@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "chess/chess_rules_wrapper.h"
 #include "motion/calibration.h"
 #include "motion/mock_actuator.h"
 #include "motion/waypoint_planner.h"
@@ -318,14 +319,166 @@ bool testWaypointPlannerPrimitives() {
   return true;
 }
 
+// Check 2: Perft Accuracy (thc)
+bool testCheck2PerftAccuracy() {
+  thc::ChessRules board;
+  const uint64_t d1 = chess_robot::chess::perft(board, 1);
+  const uint64_t d2 = chess_robot::chess::perft(board, 2);
+  const uint64_t d3 = chess_robot::chess::perft(board, 3);
+  CHECK(d1 == 20ULL);
+  CHECK(d2 == 400ULL);
+  CHECK(d3 == 8902ULL);
+  std::printf("[PASS] Check 2: Perft Accuracy (d1=%llu, d2=%llu, d3=%llu)\n",
+              static_cast<unsigned long long>(d1),
+              static_cast<unsigned long long>(d2),
+              static_cast<unsigned long long>(d3));
+  return true;
+}
+
+// Color projection, cell index mapping, and legal-successor matcher
+bool testRulesWrapperProjectionAndMatcher() {
+  using namespace chess_robot::chess;
+
+  // Verify exact cell index mapping against thc::Square
+  CHECK(thcSquareToCellIndex(thc::a1) == 0);
+  CHECK(thcSquareToCellIndex(thc::h1) == 7);
+  CHECK(thcSquareToCellIndex(thc::e2) == 12);
+  CHECK(thcSquareToCellIndex(thc::e4) == 28);
+  CHECK(thcSquareToCellIndex(thc::e5) == 36);
+  CHECK(thcSquareToCellIndex(thc::e7) == 52);
+  CHECK(thcSquareToCellIndex(thc::a8) == 56);
+  CHECK(thcSquareToCellIndex(thc::h8) == 63);
+  CHECK(cellIndexToThcSquare(12) == thc::e2);
+  CHECK(cellIndexToThcSquare(28) == thc::e4);
+  CHECK(cellIndexToThcSquare(36) == thc::e5);
+  CHECK(cellIndexToThcSquare(52) == thc::e7);
+
+  // Start position projection (White=M, Black=O) and FEN export
+  thc::ChessRules start;
+  char proj[65];
+  projectBoard(start, ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, proj);
+  const char* expected_start =
+      "MMMMMMMMMMMMMMMM................................OOOOOOOOOOOOOOOO";
+  CHECK(std::strcmp(proj, expected_start) == 0);
+  CHECK(proj[12] == 'M');  // e2
+  CHECK(proj[28] == '.');  // e4
+  CHECK(proj[36] == '.');  // e5
+  CHECK(proj[52] == 'O');  // e7
+
+  char fen[128];
+  CHECK(exportFen(start, fen, sizeof(fen)));
+  CHECK(std::strcmp(fen, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1") == 0);
+
+  // 1. Normal move: e2e4
+  char obs[65];
+  std::memcpy(obs, proj, 65);
+  obs[12] = '.';  // e2 vacated
+  obs[28] = 'M';  // e4 occupied by White (M)
+  MatchResult mr = matchObservation(start, obs);
+  char uci[6];
+  CHECK(mr.status == MatchStatus::UNIQUE_MATCH);
+  formatMoveUci(mr.move, uci);
+  CHECK(std::strcmp(uci, "e2e4") == 0);
+
+  // 2. Capture: 1. e4 d5 2. exd5 (destination flips O -> M)
+  thc::ChessRules cap_pos;
+  thc::Move m;
+  CHECK(m.TerseIn(&cap_pos, "e2e4"));
+  cap_pos.PlayMove(m);
+  CHECK(m.TerseIn(&cap_pos, "d7d5"));
+  cap_pos.PlayMove(m);
+  projectBoard(cap_pos, ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, obs);
+  CHECK(obs[28] == 'M');  // e4
+  CHECK(obs[35] == 'O');  // d5 (Black pawn)
+  obs[28] = '.';
+  obs[35] = 'M';          // d5 flipped to White (M)
+  mr = matchObservation(cap_pos, obs);
+  CHECK(mr.status == MatchStatus::UNIQUE_MATCH);
+  formatMoveUci(mr.move, uci);
+  CHECK(std::strcmp(uci, "e4d5") == 0);
+  CHECK(mr.move.capture != ' ');
+
+  // 3. Castling: White kingside e1g1
+  thc::ChessRules castle_pos;
+  CHECK(castle_pos.Forsyth("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 2 3"));
+  projectBoard(castle_pos, ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, obs);
+  obs[4] = '.';  // e1
+  obs[7] = '.';  // h1
+  obs[6] = 'M';  // g1
+  obs[5] = 'M';  // f1
+  mr = matchObservation(castle_pos, obs);
+  CHECK(mr.status == MatchStatus::UNIQUE_MATCH);
+  CHECK(isCastlingMove(mr.move));
+  formatMoveUci(mr.move, uci);
+  CHECK(std::strcmp(uci, "e1g1") == 0);
+
+  // 4. En passant: 1. e4 a6 2. e5 d5 3. exd6
+  thc::ChessRules ep_pos;
+  CHECK(m.TerseIn(&ep_pos, "e2e4"));
+  ep_pos.PlayMove(m);
+  CHECK(m.TerseIn(&ep_pos, "a7a6"));
+  ep_pos.PlayMove(m);
+  CHECK(m.TerseIn(&ep_pos, "e4e5"));
+  ep_pos.PlayMove(m);
+  CHECK(m.TerseIn(&ep_pos, "d7d5"));
+  ep_pos.PlayMove(m);
+  projectBoard(ep_pos, ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, obs);
+  CHECK(obs[36] == 'M');  // e5
+  CHECK(obs[35] == 'O');  // d5 victim
+  obs[36] = '.';          // e5 vacated
+  obs[35] = '.';          // d5 victim removed
+  obs[43] = 'M';          // d6 landing
+  mr = matchObservation(ep_pos, obs);
+  CHECK(mr.status == MatchStatus::UNIQUE_MATCH);
+  CHECK(isEnPassantMove(mr.move));
+  CHECK(captureSquareCellIndex(mr.move) == 35);  // d5
+  formatMoveUci(mr.move, uci);
+  CHECK(std::strcmp(uci, "e5d6") == 0);
+
+  // 5. NO_MATCH on unchanged, illegal (e2->e5), and unknown ('?') boards
+  CHECK(matchObservation(start, proj).status == MatchStatus::NO_MATCH);
+  std::memcpy(obs, proj, 65);
+  obs[12] = '.';
+  obs[36] = 'M';  // Illegal 3-square pawn jump e2->e5
+  CHECK(matchObservation(start, obs).status == MatchStatus::NO_MATCH);
+  std::memcpy(obs, proj, 65);
+  obs[12] = '.';
+  obs[28] = '?';  // Unknown cell
+  CHECK(matchObservation(start, obs).status == MatchStatus::NO_MATCH);
+
+  // 6. AMBIGUOUS_PROMOTION when pawn reaches rank 8
+  thc::ChessRules promo_pos;
+  CHECK(promo_pos.Forsyth("8/4P3/8/8/8/8/k6K/8 w - - 0 1"));
+  projectBoard(promo_pos, ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, obs);
+  CHECK(obs[52] == 'M');  // e7
+  obs[52] = '.';          // e7 vacated
+  obs[60] = 'M';          // e8 occupied by promoted piece
+  mr = matchObservation(promo_pos, obs);
+  CHECK(mr.status == MatchStatus::AMBIGUOUS_PROMOTION);
+  CHECK(mr.candidate_count == 4);
+  thc::Move chosen;
+  CHECK(resolvePromotion(mr, 'Q', chosen));
+  formatMoveUci(chosen, uci);
+  CHECK(std::strcmp(uci, "e7e8q") == 0);
+  CHECK(resolvePromotion(mr, 'n', chosen));
+  formatMoveUci(chosen, uci);
+  CHECK(std::strcmp(uci, "e7e8n") == 0);
+  CHECK(!resolvePromotion(mr, 'K', chosen));
+
+  std::printf("[PASS] Rules Wrapper: projection, cell indices, normal/cap/castle/EP/NO_MATCH/AMBIGUOUS_PROMOTION\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
-  std::printf("=== Chess Robot Milestone 1 Host Tests (Step 1) ===\n");
+  std::printf("=== Chess Robot Milestone 1 Host Tests (Step 2) ===\n");
   const bool ok = testPinConstantsRevD() &&
                   testCheck1SafetyLockout() &&
+                  testCheck2PerftAccuracy() &&
                   testCheck3ProtocolRejection() &&
-                  testWaypointPlannerPrimitives();
+                  testWaypointPlannerPrimitives() &&
+                  testRulesWrapperProjectionAndMatcher();
   std::printf("Assertions: %d run, %d failed\n", g_tests_run, g_tests_failed);
   if (!ok || g_tests_failed != 0) {
     std::printf("RESULT: FAILED\n");

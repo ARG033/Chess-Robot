@@ -26,7 +26,7 @@ controller/
 └── src/
     ├── shared/          # pins_rev_d.h, protocol.h
     ├── motion/          # calibration.h, actuator.h, mock_actuator.h, waypoint_planner.{h,cpp}
-    ├── chess/           # (Steps 2–3) third_party/{thc,mcu-max}, rules & AI wrappers
+    ├── chess/           # third_party/thc, chess_rules_wrapper.{h,cpp}; (Step 3) mcu-max & AI wrapper
     └── fsm/             # (Step 4) game_fsm.{h,cpp}
 camera/
 └── camera.ino
@@ -34,27 +34,27 @@ tests/
 └── test_milestone1.cpp
 ```
 
-## Vendored MIT Libraries (Planned in Steps 2–3)
+## Vendored MIT Libraries
 
-Stored locally under `controller/src/chess/third_party/` so firmware and host tests build from identical pinned sources:
+Stored locally (unmodified) under `controller/src/chess/third_party/` so firmware and host tests build from identical pinned sources:
 
-1. **`billforsternz/thc-chess-library`** (MIT) — Chess rules, legal move generation, `thc::ChessRules` board state, FEN export, and game-over detection. *(Step 2)*
-2. **`Gissio/mcu-max`** (MIT) — Stateless AI move search engine called via FEN handoff during `THINK`. *(Step 3)*
-
-*(Not yet vendored as of Step 1.)*
+1. **`billforsternz/thc-chess-library`** (MIT, commit `aa217cb9b4d759cd7c07e11c98526b0187b0a64b`) — **Vendored** at `controller/src/chess/third_party/thc/` (`thc.h`, `thc.cpp`, `LICENSE`). Owns chess rules, legal move generation, `thc::ChessRules` board state, FEN export, and game-over detection.
+2. **`Gissio/mcu-max`** (MIT) — Stateless AI move search engine called via FEN handoff during `THINK`. *(Planned in Step 3.)*
 
 ## Host Test Commands (`g++ -std=c++17`)
 
-**Current (Step 1 — Checks 1 & 3 + waypoint planner):**
+**Current (Step 2 — Checks 1, 2, 3, waypoint planner & rules wrapper):**
 ```bash
 g++ -std=c++17 -Wall -Wextra -Icontroller/src \
+  controller/src/chess/third_party/thc/thc.cpp \
+  controller/src/chess/chess_rules_wrapper.cpp \
   controller/src/motion/waypoint_planner.cpp \
   tests/test_milestone1.cpp -o test_milestone1 && ./test_milestone1
 ```
 
 On Windows PowerShell 5.1:
 ```powershell
-g++ -std=c++17 -Wall -Wextra -Icontroller/src controller/src/motion/waypoint_planner.cpp tests/test_milestone1.cpp -o test_milestone1.exe; if ($LASTEXITCODE -eq 0) { .\test_milestone1.exe }
+g++ -std=c++17 -Wall -Wextra -Icontroller/src controller/src/chess/third_party/thc/thc.cpp controller/src/chess/chess_rules_wrapper.cpp controller/src/motion/waypoint_planner.cpp tests/test_milestone1.cpp -o test_milestone1.exe; if ($LASTEXITCODE -eq 0) { .\test_milestone1.exe }
 ```
 
 **Target (Full Milestone 1 after Step 4 — Checks 1–5):**
