@@ -4,12 +4,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "chess/chess_ai_wrapper.h"
-#include "chess/chess_rules_wrapper.h"
-#include "motion/actuator.h"
-#include "motion/calibration.h"
-#include "motion/waypoint_planner.h"
-#include "shared/protocol.h"
+#include "../chess/chess_ai_wrapper.h"
+#include "../chess/chess_rules_wrapper.h"
+#include "../motion/actuator.h"
+#include "../motion/calibration.h"
+#include "../motion/waypoint_planner.h"
+#include "../shared/protocol.h"
 
 namespace chess_robot {
 namespace fsm {

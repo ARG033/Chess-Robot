@@ -6,9 +6,8 @@ Offline physical Cartesian chess opponent on two ESP32 boards using **Arduino ID
 
 ## Target Environment
 
-* **Host C++17 compiler (verified):** `g++ 16.2.0` (`BrechtSanders.WinLibs.POSIX.UCRT` `16.2.0-14.0.0-r3`)
-  * Installed path (if terminal has not been restarted for `PATH`):
-    `C:\Users\Amr\AppData\Local\Microsoft\WinGet\Packages\BrechtSanders.WinLibs.POSIX.UCRT_Microsoft.Winget.Source_8wekyb3d8bbwe\mingw64\bin\g++.exe`
+* **Host C/C++17 compiler (verified):** `gcc`/`g++ 16.2.0` (`BrechtSanders.WinLibs.POSIX.UCRT` `16.2.0-14.0.0-r3`)
+  * Ensure `gcc` and `g++` with C++17 support are available on `PATH` (restart your terminal after installing if needed).
 * **Controller sketch:** [controller/controller.ino](controller/controller.ino)
   * Board profile: `ESP32 Dev Module` (classic 30-pin ESP32, budget for no PSRAM)
   * Arduino core: **ESP32 Arduino Core 3.x**
