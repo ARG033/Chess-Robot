@@ -1,0 +1,2230 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cartesian Chess Robot — Rev D Simulator</title>
+<style>
+  :root {
+    --bg: #0c1117;
+    --panel: #141b24;
+    --panel-2: #19222e;
+    --border: #263242;
+    --border-hi: #384a61;
+    --text: #e6edf5;
+    --muted: #8fa1b6;
+    --dim: #5e7085;
+    --magenta: #ec48b8;
+    --magenta-dim: #7b225f;
+    --orange: #ff8c24;
+    --orange-dim: #8a460b;
+    --cyan: #22d3ee;
+    --green: #4ade80;
+    --amber: #fbbf24;
+    --red: #f43f5e;
+    --lcd-bg: #1e3315;
+    --lcd-bezel: #0a1208;
+    --lcd-fg: #a6f750;
+    --lcd-dim: rgba(166, 247, 80, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+  }
+
+  .app {
+    max-width: 1360px;
+    margin: 0 auto;
+    padding: 14px 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* Header */
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  .brand-dot {
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px rgba(74, 222, 128, 0.65);
+    flex-shrink: 0;
+  }
+  .brand-dot.busy {
+    background: var(--amber);
+    box-shadow: 0 0 10px rgba(251, 191, 36, 0.75);
+  }
+  .brand-dot.err {
+    background: var(--red);
+    box-shadow: 0 0 10px rgba(244, 63, 94, 0.75);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 16px;
+    letter-spacing: 0.04em;
+    font-weight: 700;
+  }
+  .brand .sub {
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .chips {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .chip {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-hi);
+    background: var(--panel-2);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .chip.safe {
+    border-color: rgba(251, 191, 36, 0.45);
+    color: var(--amber);
+    background: rgba(251, 191, 36, 0.08);
+  }
+  .chip.state {
+    border-color: rgba(34, 211, 238, 0.5);
+    color: var(--cyan);
+    background: rgba(34, 211, 238, 0.08);
+    font-weight: 700;
+  }
+  .chip.state.warn {
+    border-color: rgba(251, 191, 36, 0.65);
+    color: var(--amber);
+    background: rgba(251, 191, 36, 0.12);
+  }
+  .chip.state.over {
+    border-color: rgba(244, 63, 94, 0.65);
+    color: #ff8aa0;
+    background: rgba(244, 63, 94, 0.12);
+  }
+
+  /* Main grid */
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(480px, 1.18fr) minmax(360px, 0.82fr);
+    gap: 14px;
+    align-items: start;
+  }
+  @media (max-width: 980px) {
+    .grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 12px;
+  }
+  .card-title {
+    font-size: 11px;
+    font-family: var(--mono);
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--muted);
+    margin: 0 0 8px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  /* SVG Stage */
+  .stage-card {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .stage-wrap {
+    position: relative;
+    width: 100%;
+    background: #0a0f14;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  #machineSvg {
+    display: block;
+    width: 100%;
+    height: auto;
+    user-select: none;
+    touch-action: manipulation;
+  }
+  .stage-legend {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .legend-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .telemetry-bar {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 6px;
+  }
+  .t-cell {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-family: var(--mono);
+  }
+  .t-label {
+    font-size: 10px;
+    color: var(--dim);
+    text-transform: uppercase;
+  }
+  .t-val {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text);
+    margin-top: 1px;
+  }
+  .t-val.mag-on { color: var(--cyan); }
+  .t-val.z-down { color: var(--amber); }
+  .t-val.z-rel { color: var(--orange); }
+
+  /* Right column */
+  .sidebar {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  /* 16x2 Character LCD */
+  .lcd-bezel {
+    background: #101610;
+    border: 2px solid #2b352a;
+    border-radius: 8px;
+    padding: 10px;
+    box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.75);
+  }
+  .lcd-screen {
+    background:
+      linear-gradient(180deg, rgba(255,255,255,0.03), rgba(0,0,0,0.08)),
+      repeating-linear-gradient(0deg, transparent, transparent 3px, rgba(0,0,0,0.12) 3px, rgba(0,0,0,0.12) 4px),
+      var(--lcd-bg);
+    border: 1px solid #355425;
+    border-radius: 4px;
+    padding: 8px 10px;
+    font-family: var(--mono);
+    color: var(--lcd-fg);
+    text-shadow: 0 0 6px rgba(166, 247, 80, 0.45);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .lcd-row {
+    display: grid;
+    grid-template-columns: repeat(16, 1fr);
+    gap: 2px;
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1.2;
+  }
+  .lcd-cell {
+    text-align: center;
+    background: var(--lcd-dim);
+    border-radius: 2px;
+    padding: 2px 0;
+  }
+
+  /* Clock + Controls */
+  .clock-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+  .clock-box {
+    background: #0b1016;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 14px;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    flex: 1;
+  }
+  .clock-digits {
+    font-family: var(--mono);
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: 0.04em;
+    color: var(--text);
+  }
+  .clock-digits.low { color: var(--red); }
+  .clock-meta {
+    display: flex;
+    flex-direction: column;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    gap: 2px;
+  }
+  .led {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--dim);
+    margin-right: 4px;
+  }
+  .led.on {
+    background: var(--green);
+    box-shadow: 0 0 6px var(--green);
+  }
+
+  .turn-badge {
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 6px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    text-align: right;
+  }
+  .turn-badge strong {
+    display: block;
+    font-size: 12px;
+  }
+  .turn-badge.check {
+    border-color: var(--red);
+    color: #ff9eb0;
+    background: rgba(244, 63, 94, 0.14);
+  }
+
+  .diff-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border-hi);
+    border-radius: 7px;
+    overflow: hidden;
+    background: #0d131a;
+  }
+  .seg button {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 6px 10px;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s;
+  }
+  .seg button + button {
+    border-left: 1px solid var(--border);
+  }
+  .seg button.active {
+    background: #22354c;
+    color: var(--cyan);
+  }
+  .btn {
+    border: 1px solid var(--border-hi);
+    background: var(--panel-2);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 7px 11px;
+    border-radius: 7px;
+    cursor: pointer;
+    transition: background 0.12s, border-color 0.12s, transform 0.06s;
+  }
+  .btn:hover:not(:disabled) {
+    background: #212e3d;
+    border-color: #4f6682;
+  }
+  .btn:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .btn.primary {
+    border-color: rgba(34, 211, 238, 0.55);
+    color: var(--cyan);
+    background: rgba(34, 211, 238, 0.1);
+  }
+
+  /* Physical PRESS MOVE button */
+  .move-btn-wrap {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .phys-btn {
+    position: relative;
+    flex: 0 0 164px;
+    height: 58px;
+    border-radius: 12px;
+    border: 2px solid #7a1c2d;
+    background: linear-gradient(180deg, #e11d48 0%, #be123c 55%, #881337 100%);
+    color: #fff;
+    font-family: var(--mono);
+    font-size: 14px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    cursor: pointer;
+    box-shadow:
+      0 6px 0 #5b0d24,
+      0 10px 18px rgba(0, 0, 0, 0.45),
+      inset 0 2px 1px rgba(255, 255, 255, 0.35);
+    transition: transform 0.07s ease, box-shadow 0.07s ease, filter 0.15s ease;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  }
+  .phys-btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
+  .phys-btn:active:not(:disabled) {
+    transform: translateY(5px);
+    box-shadow:
+      0 1px 0 #5b0d24,
+      0 3px 6px rgba(0, 0, 0, 0.45),
+      inset 0 2px 4px rgba(0, 0, 0, 0.35);
+  }
+  .phys-btn.ready {
+    animation: readyPulse 1.3s ease-in-out infinite;
+  }
+  .phys-btn:disabled {
+    filter: grayscale(0.65) brightness(0.65);
+    cursor: not-allowed;
+    animation: none;
+  }
+  @keyframes readyPulse {
+    0%, 100% {
+      box-shadow:
+        0 6px 0 #5b0d24,
+        0 0 0 0 rgba(251, 191, 36, 0.65),
+        inset 0 2px 1px rgba(255, 255, 255, 0.35);
+    }
+    50% {
+      box-shadow:
+        0 6px 0 #5b0d24,
+        0 0 0 9px rgba(251, 191, 36, 0),
+        inset 0 2px 1px rgba(255, 255, 255, 0.45);
+    }
+  }
+  .move-info {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 0;
+  }
+  .staged-line {
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .staged-line .hint { color: var(--muted); font-size: 11px; }
+  .opts-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    font-size: 11px;
+    color: var(--muted);
+    font-family: var(--mono);
+  }
+  .opts-row label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .opts-row select {
+    background: #0d131a;
+    color: var(--text);
+    border: 1px solid var(--border-hi);
+    border-radius: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 5px;
+  }
+  .inject-row {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .inject-row input {
+    flex: 1;
+    min-width: 0;
+    background: #0b1016;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 5px 8px;
+  }
+  .inject-row input:focus {
+    outline: none;
+    border-color: var(--cyan);
+  }
+
+  /* Captured tray & FEN */
+  .cap-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .cap-box {
+    background: #0d131a;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    min-height: 44px;
+  }
+  .cap-box .cap-lbl {
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--dim);
+    margin-bottom: 3px;
+  }
+  .cap-icons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+    min-height: 20px;
+    align-items: center;
+  }
+  .cap-icons svg { width: 18px; height: 18px; }
+  .fen-row {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    background: #0b1016;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+  }
+  .fen-text {
+    flex: 1;
+    min-width: 0;
+    font-family: var(--mono);
+    font-size: 10px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Tabs + Log / Waypoint Table */
+  .tabs {
+    display: flex;
+    gap: 4px;
+    margin-bottom: 8px;
+  }
+  .tab {
+    flex: 1;
+    border: 1px solid var(--border);
+    background: #0d131a;
+    color: var(--muted);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+  .tab.active {
+    background: #1f3045;
+    border-color: rgba(34, 211, 238, 0.5);
+    color: var(--cyan);
+  }
+  .log-pane {
+    background: #0a0f14;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    height: 255px;
+    overflow-y: auto;
+    padding: 7px 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.48;
+  }
+  .log-pane::-webkit-scrollbar { width: 7px; }
+  .log-pane::-webkit-scrollbar-thumb { background: #2c3b4d; border-radius: 4px; }
+  .log-line {
+    white-space: pre-wrap;
+    word-break: break-all;
+    padding: 1px 0;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.04);
+  }
+  .log-tx  { color: #38bdf8; }
+  .log-rx  { color: #a3e635; }
+  .log-fsm { color: #fbbf24; }
+  .log-ai  { color: #f472b6; }
+  .log-act { color: #22d3ee; }
+  .log-err { color: #fb7185; }
+  .log-sys { color: #94a3b8; }
+
+  .wp-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-family: var(--mono);
+    font-size: 10.5px;
+  }
+  .wp-table th {
+    text-align: left;
+    color: var(--dim);
+    border-bottom: 1px solid var(--border);
+    padding: 3px 4px;
+    position: sticky;
+    top: 0;
+    background: #0a0f14;
+  }
+  .wp-table td {
+    padding: 3px 4px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+    color: var(--text);
+  }
+  .wp-table tr.active-wp td {
+    background: rgba(34, 211, 238, 0.18);
+    color: var(--cyan);
+    font-weight: 700;
+  }
+  .wp-table tr.basket-wp td {
+    color: var(--amber);
+  }
+  .hidden { display: none !important; }
+
+  /* Promotion modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 10, 14, 0.78);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+    backdrop-filter: blur(3px);
+  }
+  .modal {
+    background: var(--panel);
+    border: 1px solid var(--magenta);
+    border-radius: 12px;
+    padding: 18px 20px;
+    width: min(380px, 92vw);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.7);
+    text-align: center;
+  }
+  .modal h2 {
+    margin: 0 0 6px;
+    font-size: 16px;
+    font-family: var(--mono);
+    color: var(--magenta);
+  }
+  .modal p {
+    margin: 0 0 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .promo-choices {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+  .promo-btn {
+    background: var(--panel-2);
+    border: 1px solid var(--border-hi);
+    border-radius: 9px;
+    padding: 10px 6px;
+    cursor: pointer;
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 700;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    transition: border-color 0.12s, background 0.12s, transform 0.08s;
+  }
+  .promo-btn:hover {
+    border-color: var(--magenta);
+    background: rgba(236, 72, 184, 0.14);
+    transform: translateY(-2px);
+  }
+  .promo-btn svg { width: 38px; height: 38px; }
+
+  .toast {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #1b2635;
+    border: 1px solid var(--border-hi);
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: 12px;
+    padding: 8px 14px;
+    border-radius: 8px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    z-index: 60;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.2s;
+  }
+  .toast.show { opacity: 1; }
+  .toast.err { border-color: var(--red); color: #ff9eb0; }
+
+  /* Subtle square styling */
+  .sq-hit { cursor: pointer; }
+  .sq-hit:hover { stroke: rgba(255, 255, 255, 0.45); stroke-width: 1.2; }
+</style>
+</head>
+<body>
+<div class="app">
+  <!-- Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div id="statusDot" class="brand-dot"></div>
+      <div>
+        <h1>CARTESIAN CHESS ROBOT — REV D SIMULATOR</h1>
+        <div class="sub">Driven by real controller/src/ C++ (GameFsm · thc · mcu-max · WaypointPlanner · MockActuator · protocol.h)</div>
+      </div>
+    </div>
+    <div class="chips">
+      <span id="safetyChip" class="chip safe">FW valid=false · Sim test cal</span>
+      <span id="scanChip" class="chip">SCAN #0</span>
+      <span id="stateChip" class="chip state">BOOT_SAFE</span>
+    </div>
+  </header>
+
+  <main class="grid">
+    <!-- Left: Machine Envelope + Board + Basket + Park + Gantry -->
+    <section class="card stage-card">
+      <div class="card-title">
+        <span>2D Machine Envelope (mm) — Exact MockActuator Coordinates</span>
+        <span id="lastMoveLabel" style="color:var(--cyan);">Ready</span>
+      </div>
+      <div class="stage-wrap">
+        <svg id="machineSvg" viewBox="0 0 462 440" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Cartesian Chess Robot 2D Simulator"></svg>
+      </div>
+      <div class="telemetry-bar">
+        <div class="t-cell"><div class="t-label">Gantry X</div><div id="telX" class="t-val">0.0 mm</div></div>
+        <div class="t-cell"><div class="t-label">Gantry Y</div><div id="telY" class="t-val">0.0 mm</div></div>
+        <div class="t-cell"><div class="t-label">Servo Z</div><div id="telZ" class="t-val">TRAVEL</div></div>
+        <div class="t-cell"><div class="t-label">Electromagnet</div><div id="telMag" class="t-val">OFF</div></div>
+      </div>
+      <div class="stage-legend">
+        <div class="legend-group">
+          <span class="legend-item"><span class="swatch" style="background:var(--magenta);"></span>White / Human (M)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--orange);"></span>Black / Robot (O)</span>
+          <span class="legend-item"><span class="swatch" style="background:var(--cyan);"></span>Magnet ON / Trail</span>
+        </div>
+        <span style="color:var(--dim);">Click pieces to stage · Shift+Click to test illegal scan</span>
+      </div>
+    </section>
+
+    <!-- Right: LCD, Controls, Physical Move Button, Captures, Logs -->
+    <aside class="sidebar">
+      <!-- 16x2 LCD -->
+      <section class="card">
+        <div class="card-title">
+          <span>16×2 I2C LCD Readout</span>
+          <span id="faultLabel" style="color:var(--dim);">FAULT: NONE</span>
+        </div>
+        <div class="lcd-bezel">
+          <div class="lcd-screen" aria-live="polite">
+            <div id="lcdRow1" class="lcd-row"></div>
+            <div id="lcdRow2" class="lcd-row"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Clock + Difficulty -->
+      <section class="card">
+        <div class="card-title">
+          <span>Human Clock &amp; AI Difficulty</span>
+          <span id="aiTimeLabel" style="color:var(--dim);">AI: —</span>
+        </div>
+        <div class="clock-row">
+          <div class="clock-box">
+            <div id="clockDigits" class="clock-digits">10:00</div>
+            <div class="clock-meta">
+              <span><span id="clockLed" class="led"></span><span id="clockState">PAUSED</span></span>
+              <span id="sideLabel">White to play</span>
+            </div>
+          </div>
+          <div id="turnBadge" class="turn-badge">
+            <strong id="turnHeading">SETUP</strong>
+            <span id="turnSub" style="color:var(--muted);">Waiting</span>
+          </div>
+        </div>
+        <div class="diff-row">
+          <div class="seg" role="group" aria-label="AI Difficulty">
+            <button data-diff="EASY">EASY</button>
+            <button data-diff="MEDIUM" class="active">MEDIUM</button>
+            <button data-diff="HARD">HARD</button>
+          </div>
+          <button id="newGameBtn" class="btn primary">New Game</button>
+          <button id="resetBtn" class="btn">Reset (LOCK)</button>
+        </div>
+      </section>
+
+      <!-- Physical MOVE button -->
+      <section class="card">
+        <div class="card-title">
+          <span>Physical Panel Input</span>
+          <span id="stageHint" style="color:var(--amber);">Click a White piece</span>
+        </div>
+        <div class="move-btn-wrap">
+          <button id="pressMoveBtn" class="phys-btn" disabled>PRESS MOVE</button>
+          <div class="move-info">
+            <div class="staged-line">
+              <span id="stagedText">No move staged</span>
+              <button id="cancelStageBtn" class="btn" style="padding:3px 7px;font-size:10px;" disabled>Undo</button>
+            </div>
+            <div class="opts-row">
+              <label><input type="checkbox" id="autoScanChk" />Auto-press</label>
+              <label><input type="checkbox" id="camOverlayChk" />CAM M/O</label>
+              <label>Speed
+                <select id="speedSel">
+                  <option value="0.5">0.5×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="2">2×</option>
+                  <option value="4">4×</option>
+                </select>
+              </label>
+            </div>
+          </div>
+        </div>
+        <div class="inject-row">
+          <input id="uciInput" type="text" maxlength="5" placeholder="Manual UCI (e.g. e2e4 or illegal e2e5)" />
+          <button id="injectBtn" class="btn">Stage UCI</button>
+        </div>
+      </section>
+
+      <!-- Captured Pieces & FEN -->
+      <section class="card">
+        <div class="card-title">
+          <span>Captured Pieces &amp; confirmedBoard</span>
+          <span id="basketCount" style="color:var(--dim);">Basket: 0</span>
+        </div>
+        <div class="cap-grid">
+          <div class="cap-box">
+            <div class="cap-lbl">BY HUMAN (ORANGE)</div>
+            <div id="capByHuman" class="cap-icons"></div>
+          </div>
+          <div class="cap-box">
+            <div class="cap-lbl">BY ROBOT (MAGENTA)</div>
+            <div id="capByRobot" class="cap-icons"></div>
+          </div>
+        </div>
+        <div class="fen-row">
+          <span id="fenText" class="fen-text">rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1</span>
+          <button id="copyFenBtn" class="btn" style="padding:2px 7px;font-size:10px;">Copy</button>
+        </div>
+      </section>
+
+      <!-- Live UART2 / FSM Log + Waypoints table -->
+      <section class="card">
+        <div class="tabs">
+          <button id="tabLogBtn" class="tab active">UART2 / FSM Log</button>
+          <button id="tabWpBtn" class="tab">Waypoints (<span id="wpCount">0</span>)</button>
+        </div>
+        <div id="logPane" class="log-pane"></div>
+        <div id="wpPane" class="log-pane hidden" style="padding:0;">
+          <table class="wp-table">
+            <thead>
+              <tr><th>#</th><th>OP</th><th>X</th><th>Y</th><th>Z</th><th>MAG</th><th>MS</th></tr>
+            </thead>
+            <tbody id="wpBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </aside>
+  </main>
+</div>
+
+<!-- Promotion Modal -->
+<div id="promoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="promoTitle">
+  <div class="modal">
+    <h2 id="promoTitle">MANUAL_ASSIST: PROMOTION</h2>
+    <p>Camera cannot distinguish promoted piece types (all read as 'M'). Select piece to send <code>promote &lt;q|r|b|n&gt;</code>:</p>
+    <div id="promoChoices" class="promo-choices"></div>
+  </div>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const PAD_L = 40, PAD_T = 24, PAD_R = 42, PAD_B = 36;
+  const FILES = ["a","b","c","d","e","f","g","h"];
+
+  // Clean inline vector chess piece shapes inside a 45x45 viewBox.
+  const PIECE_SHAPES = {
+    K: `
+      <path d="M22.5 6v6M19.5 9h6" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M22.5 14c-3.5-3.5-9-1-9 5.5 0 4 3 7.5 4.5 10h9c1.5-2.5 4.5-6 4.5-10 0-6.5-5.5-9-9-5.5z"/>
+      <path d="M13 31h19l1.5 5H11.5z"/>
+      <rect x="10.5" y="36" width="24" height="3.5" rx="1.4"/>
+    `,
+    Q: `
+      <circle cx="9" cy="14" r="2.2"/><circle cx="15.5" cy="10" r="2.2"/>
+      <circle cx="22.5" cy="8.5" r="2.2"/><circle cx="29.5" cy="10" r="2.2"/>
+      <circle cx="36" cy="14" r="2.2"/>
+      <path d="M9.5 16.5L13 30h19l3.5-13.5-6.2 7L22.5 11.5l-6.8 12z"/>
+      <path d="M12.5 31h20l1 4.5h-22z"/>
+      <rect x="10.5" y="36" width="24" height="3.5" rx="1.4"/>
+    `,
+    R: `
+      <path d="M12 10h4v4h4.5v-4h4v4H29v-4h4v7l-3 3v10l3.5 3.5v2H11.5v-2L15 30V20l-3-3z"/>
+      <rect x="10.5" y="36" width="24" height="3.5" rx="1.4"/>
+    `,
+    B: `
+      <circle cx="22.5" cy="9" r="2.4"/>
+      <path d="M22.5 12c-5 4-8 9.2-8 14 0 3.2 2 5 4 6h8c2-1 4-2.8 4-6 0-4.8-3-10-8-14z"/>
+      <path d="M19.5 21.5l6 6M25.5 21.5l-6 6" fill="none" stroke-width="2" stroke-linecap="round"/>
+      <path d="M13 32h19l1.2 3.8H11.8z"/>
+      <rect x="10.5" y="36" width="24" height="3.5" rx="1.4"/>
+    `,
+    N: `
+      <path d="M14 35.5l1.5-10.5c-2.5-.8-4.5-2.5-4.5-5 0-1.5.7-2.6 2-3.4l2.8-6.4 3.5 1.8c3.6-.8 7.5 1.2 9.5 4.8 1.5 2.7 2.2 6.8 2.2 12.2v6.5z"/>
+      <circle cx="19" cy="17.2" r="1.4" stroke="none"/>
+      <path d="M11.5 36h22v3.5h-22z"/>
+    `,
+    P: `
+      <circle cx="22.5" cy="13.5" r="5"/>
+      <path d="M16.5 20.5h12l-1.5 4.5 4 7H14l4-7z"/>
+      <path d="M12.5 32.5h20l1 3.5h-22z"/>
+      <rect x="11" y="36" width="23" height="3.4" rx="1.3"/>
+    `
+  };
+
+  function el(tag, attrs = {}, parent = null) {
+    const n = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      n.setAttribute(k, String(v));
+    }
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+
+  function makePieceSvg(ch, size = 18) {
+    if (!ch || ch === ".") return null;
+    const isWhite = ch === ch.toUpperCase();
+    const type = ch.toUpperCase();
+    const fill = isWhite ? "#ec48b8" : "#ff8c24";
+    const stroke = isWhite ? "#2b0620" : "#2f1503";
+    const eyeFill = isWhite ? "#ffe2f5" : "#2f1503";
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 45 45");
+    svg.setAttribute("width", String(size));
+    svg.setAttribute("height", String(size));
+    svg.innerHTML = `<g fill="${fill}" stroke="${stroke}" stroke-width="2.1" stroke-linejoin="round">${PIECE_SHAPES[type] || ""}</g>`;
+    const circle = svg.querySelector("circle[stroke='none']");
+    if (circle) circle.setAttribute("fill", eyeFill);
+    return svg;
+  }
+
+  function cellName(idx) {
+    return FILES[idx & 7] + String(((idx >> 3) & 7) + 1);
+  }
+  function parseCell(name) {
+    if (!name || name.length < 2) return -1;
+    const f = name.charCodeAt(0) - 97;
+    const r = name.charCodeAt(1) - 49;
+    if (f < 0 || f > 7 || r < 0 || r > 7) return -1;
+    return r * 8 + f;
+  }
+
+  // Default Rev D nominal geometry (replaced dynamically by sim_bridge.exe's calibration JSON).
+  const DEFAULT_CAL = {
+    min_x_mm: 0, max_x_mm: 380, min_y_mm: 0, max_y_mm: 380,
+    a1_mm: { x: 67.5, y: 107.5 },
+    step_file_mm: { x: 35, y: 0 },
+    step_rank_mm: { x: 0, y: 35 },
+    park_mm: { x: 20, y: 20 },
+    basket_approach_mm: { x: 312.5, y: 334 },
+    basket_drop_mm: { x: 365, y: 334 },
+    servo_travel_us: 1000, servo_pickup_us: 2000, servo_basket_release_us: 1200
+  };
+
+  // App state
+  let cal = DEFAULT_CAL;
+  let serverState = null;       // Last JSON event from sim_bridge.exe
+  let displayBoard = new Array(64).fill(".");
+  let displayCapHuman = [];
+  let displayCapRobot = [];
+  let difficulty = "MEDIUM";
+  let selectedSq = -1;
+  let stagedMove = null;        // { from, to, uci, illegal? }
+  let gantry = { x: 0, y: 0, z: "TRAVEL", magnet: false };
+  let heldPiece = null;         // piece char carried by magnet during animation
+  let basketDroppedAnim = [];   // extra pieces dropped visually into basket chute
+  let trailWaypoints = [];
+  let lastWaypoints = [];
+  let activeWpIndex = -1;
+  let isAnimating = false;
+  let isBusy = false;
+  let localClockMs = 600000;
+  let localClockRunning = false;
+  let lastClockTickPerf = performance.now();
+  let animToken = 0;
+
+  // DOM refs
+  const svg = document.getElementById("machineSvg");
+  const statusDot = document.getElementById("statusDot");
+  const safetyChip = document.getElementById("safetyChip");
+  const scanChip = document.getElementById("scanChip");
+  const stateChip = document.getElementById("stateChip");
+  const lastMoveLabel = document.getElementById("lastMoveLabel");
+  const telX = document.getElementById("telX");
+  const telY = document.getElementById("telY");
+  const telZ = document.getElementById("telZ");
+  const telMag = document.getElementById("telMag");
+  const lcdRow1 = document.getElementById("lcdRow1");
+  const lcdRow2 = document.getElementById("lcdRow2");
+  const faultLabel = document.getElementById("faultLabel");
+  const aiTimeLabel = document.getElementById("aiTimeLabel");
+  const clockDigits = document.getElementById("clockDigits");
+  const clockLed = document.getElementById("clockLed");
+  const clockState = document.getElementById("clockState");
+  const sideLabel = document.getElementById("sideLabel");
+  const turnBadge = document.getElementById("turnBadge");
+  const turnHeading = document.getElementById("turnHeading");
+  const turnSub = document.getElementById("turnSub");
+  const pressMoveBtn = document.getElementById("pressMoveBtn");
+  const cancelStageBtn = document.getElementById("cancelStageBtn");
+  const stagedText = document.getElementById("stagedText");
+  const stageHint = document.getElementById("stageHint");
+  const autoScanChk = document.getElementById("autoScanChk");
+  const camOverlayChk = document.getElementById("camOverlayChk");
+  const speedSel = document.getElementById("speedSel");
+  const uciInput = document.getElementById("uciInput");
+  const injectBtn = document.getElementById("injectBtn");
+  const newGameBtn = document.getElementById("newGameBtn");
+  const resetBtn = document.getElementById("resetBtn");
+  const capByHumanEl = document.getElementById("capByHuman");
+  const capByRobotEl = document.getElementById("capByRobot");
+  const basketCountEl = document.getElementById("basketCount");
+  const fenText = document.getElementById("fenText");
+  const copyFenBtn = document.getElementById("copyFenBtn");
+  const logPane = document.getElementById("logPane");
+  const wpPane = document.getElementById("wpPane");
+  const wpBody = document.getElementById("wpBody");
+  const wpCount = document.getElementById("wpCount");
+  const tabLogBtn = document.getElementById("tabLogBtn");
+  const tabWpBtn = document.getElementById("tabWpBtn");
+  const promoModal = document.getElementById("promoModal");
+  const promoChoices = document.getElementById("promoChoices");
+  const toastEl = document.getElementById("toast");
+
+  // SVG layer groups
+  let layerBg, layerSquares, layerHighlights, layerTrail, layerPieces, layerOverlay, layerBasketPieces, layerGantry;
+  let railY, railX, headGroup, headZRing, headMagGlow, headCore, headLabelBg, headLabel, heldLayer;
+
+  function toSvgX(xMm) { return PAD_L + (xMm - cal.min_x_mm); }
+  function toSvgY(yMm) { return PAD_T + (cal.max_y_mm - yMm); }
+  function squareCenterMm(idx) {
+    const f = idx & 7;
+    const r = (idx >> 3) & 7;
+    return {
+      x: cal.a1_mm.x + f * cal.step_file_mm.x + r * cal.step_rank_mm.x,
+      y: cal.a1_mm.y + f * cal.step_file_mm.y + r * cal.step_rank_mm.y
+    };
+  }
+
+  let toastTimer = null;
+  function showToast(msg, isErr = false) {
+    toastEl.textContent = msg;
+    toastEl.className = "toast show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.className = "toast"; }, 2800);
+  }
+
+  function formatClock(ms) {
+    const clamped = Math.max(0, Math.floor(ms / 1000));
+    const m = Math.floor(clamped / 60);
+    const s = clamped % 60;
+    return String(m).padStart(2, "0") + ":" + String(s).padStart(2, "0");
+  }
+
+  function setLcdText(rowEl, text) {
+    const s = (text || "").slice(0, 16).padEnd(16, " ");
+    if (!rowEl.children.length) {
+      for (let i = 0; i < 16; i++) {
+        const span = document.createElement("span");
+        span.className = "lcd-cell";
+        rowEl.appendChild(span);
+      }
+    }
+    for (let i = 0; i < 16; i++) {
+      rowEl.children[i].textContent = s[i] === " " ? "\u00a0" : s[i];
+    }
+  }
+
+  function updateLcd() {
+    const st = serverState ? serverState.state : "BOOT_SAFE";
+    const clk = formatClock(localClockMs);
+    let r1 = "";
+    let r2 = "";
+
+    if (isAnimating) {
+      const zShort = gantry.z === "BASKET_RELEASE" ? "REL" : gantry.z === "PICKUP" ? "DWN" : "UP";
+      r1 = `ROBOT ${gantry.magnet ? "MAG:ON" : "MAG:OF"} ${zShort}`;
+      r2 = `X${Math.round(gantry.x).toString().padStart(3," ")} Y${Math.round(gantry.y).toString().padStart(3," ")} MOVE`;
+    } else if (st === "HUMAN_TURN") {
+      r1 = `YOUR TURN  ${clk}`;
+      if (stagedMove) {
+        r2 = `${stagedMove.from.toUpperCase()}->${stagedMove.to.toUpperCase()} PRESS BTN`;
+      } else if (serverState && serverState.in_check) {
+        r2 = "CHECK! YOUR MOVE";
+      } else {
+        r2 = "MOVE & PRESS BTN";
+      }
+    } else if (st === "CORRECT") {
+      r1 = `CORRECT    ${clk}`;
+      r2 = "BAD MOVE! RETRY ";
+    } else if (st === "MANUAL_ASSIST" && serverState && serverState.awaiting_promotion) {
+      r1 = "PROMOTE PAWN!   ";
+      r2 = "PICK: Q  R  B  N";
+    } else if (st === "GAME_OVER") {
+      const reason = serverState ? serverState.game_over_reason : "DONE";
+      r1 = "GAME OVER       ";
+      r2 = reason.replaceAll("_", " ").slice(0, 16);
+    } else if (st === "BOOT_SAFE") {
+      r1 = "BOOT_SAFE       ";
+      r2 = "ACTUATION LOCKED";
+    } else if (st === "THINK") {
+      r1 = `THINKING   ${clk}`;
+      r2 = `AI: ${difficulty}`;
+    } else {
+      r1 = st.slice(0, 10).padEnd(10, " ") + " " + clk;
+      r2 = (serverState && serverState.prompt ? serverState.prompt : "").slice(0, 16);
+    }
+    setLcdText(lcdRow1, r1);
+    setLcdText(lcdRow2, r2);
+  }
+
+  function addLog(kind, text) {
+    const line = document.createElement("div");
+    line.className = `log-line log-${kind}`;
+    const ts = new Date().toTimeString().slice(0, 8);
+    line.textContent = `[${ts}] ${text}`;
+    logPane.appendChild(line);
+    while (logPane.children.length > 260) {
+      logPane.removeChild(logPane.firstChild);
+    }
+    logPane.scrollTop = logPane.scrollHeight;
+  }
+
+  function buildScene() {
+    svg.innerHTML = "";
+    const w = PAD_L + (cal.max_x_mm - cal.min_x_mm) + PAD_R;
+    const h = PAD_T + (cal.max_y_mm - cal.min_y_mm) + PAD_B;
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+
+    const defs = el("defs", {}, svg);
+    const glow = el("filter", { id: "magGlow", x: "-60%", y: "-60%", width: "220%", height: "220%" }, defs);
+    el("feGaussianBlur", { stdDeviation: "4", result: "b" }, glow);
+    const merge = el("feMerge", {}, glow);
+    el("feMergeNode", { in: "b" }, merge);
+    el("feMergeNode", { in: "SourceGraphic" }, merge);
+
+    layerBg = el("g", {}, svg);
+    layerSquares = el("g", {}, svg);
+    layerHighlights = el("g", {}, svg);
+    layerTrail = el("g", {}, svg);
+    layerBasketPieces = el("g", {}, svg);
+    layerPieces = el("g", {}, svg);
+    layerOverlay = el("g", {}, svg);
+    layerGantry = el("g", {}, svg);
+
+    // Outer machine travel envelope
+    const ex = toSvgX(cal.min_x_mm);
+    const ey = toSvgY(cal.max_y_mm);
+    const ew = cal.max_x_mm - cal.min_x_mm;
+    const eh = cal.max_y_mm - cal.min_y_mm;
+    el("rect", {
+      x: ex, y: ey, width: ew, height: eh, rx: 4,
+      fill: "#0d141b", stroke: "#2d3c4f", "stroke-width": 1.6
+    }, layerBg);
+
+    // Subtle millimeter grid
+    for (let mm = 0; mm <= 380; mm += 35) {
+      if (mm > 0 && mm < 380) {
+        el("line", { x1: toSvgX(mm), y1: ey, x2: toSvgX(mm), y2: ey + eh, stroke: "rgba(255,255,255,0.03)", "stroke-width": 0.6 }, layerBg);
+        el("line", { x1: ex, y1: toSvgY(mm), x2: ex + ew, y2: toSvgY(mm), stroke: "rgba(255,255,255,0.03)", "stroke-width": 0.6 }, layerBg);
+      }
+    }
+    // Axis labels
+    for (const mm of [0, 100, 200, 300, 380]) {
+      const tx = el("text", { x: toSvgX(mm), y: ey + eh + 14, fill: "#5a6c82", "font-size": 8, "font-family": "monospace", "text-anchor": "middle" }, layerBg);
+      tx.textContent = mm;
+      const ty = el("text", { x: ex - 7, y: toSvgY(mm) + 2.5, fill: "#5a6c82", "font-size": 8, "font-family": "monospace", "text-anchor": "end" }, layerBg);
+      ty.textContent = mm;
+    }
+    const xl = el("text", { x: ex + ew / 2, y: ey + eh + 27, fill: "#6f8299", "font-size": 8.5, "font-family": "monospace", "text-anchor": "middle" }, layerBg);
+    xl.textContent = "X AXIS (mm) — RIGHT-HAND BASKET CHUTE";
+    const yl = el("text", {
+      x: 11, y: ey + eh / 2, fill: "#6f8299", "font-size": 8.5, "font-family": "monospace",
+      "text-anchor": "middle", transform: `rotate(-90 11 ${ey + eh / 2})`
+    }, layerBg);
+    yl.textContent = "Y AXIS (mm)";
+
+    // Board frame
+    const sqSize = Math.abs(cal.step_file_mm.x || 35);
+    const half = sqSize / 2;
+    const bx0 = cal.a1_mm.x - half;
+    const by0 = cal.a1_mm.y - half;
+    el("rect", {
+      x: toSvgX(bx0) - 4, y: toSvgY(by0 + 8 * sqSize) - 4,
+      width: 8 * sqSize + 8, height: 8 * sqSize + 8,
+      rx: 3, fill: "#1b2430", stroke: "#405268", "stroke-width": 1.4
+    }, layerBg);
+
+    // 8x8 Chess squares (index 0=a1..63=h8)
+    for (let idx = 0; idx < 64; idx++) {
+      const f = idx & 7;
+      const r = (idx >> 3) & 7;
+      const c = squareCenterMm(idx);
+      const isLight = ((f + r) & 1) === 1;
+      const rect = el("rect", {
+        x: toSvgX(c.x - half),
+        y: toSvgY(c.y + half),
+        width: sqSize,
+        height: sqSize,
+        fill: isLight ? "#364456" : "#1f2936",
+        stroke: "rgba(255,255,255,0.04)",
+        "stroke-width": 0.4,
+        class: "sq-hit",
+        "data-sq": idx
+      }, layerSquares);
+      rect.addEventListener("click", (ev) => onSquareClick(idx, ev));
+    }
+
+    // Algebraic coordinate labels
+    for (let f = 0; f < 8; f++) {
+      const c = squareCenterMm(f);
+      const t = el("text", {
+        x: toSvgX(c.x), y: toSvgY(by0) + 13,
+        fill: "#94a6bc", "font-size": 9, "font-family": "monospace", "font-weight": "700", "text-anchor": "middle"
+      }, layerBg);
+      t.textContent = FILES[f];
+    }
+    for (let r = 0; r < 8; r++) {
+      const c = squareCenterMm(r * 8);
+      const t = el("text", {
+        x: toSvgX(bx0) - 10, y: toSvgY(c.y) + 3,
+        fill: "#94a6bc", "font-size": 9, "font-family": "monospace", "font-weight": "700", "text-anchor": "middle"
+      }, layerBg);
+      t.textContent = String(r + 1);
+    }
+
+    // Right-hand capture basket chute & straight-in guide rail
+    const ba = cal.basket_approach_mm;
+    const bd = cal.basket_drop_mm;
+    const chuteX = bx0 + 8 * sqSize + 6;
+    const chuteW = Math.max(44, cal.max_x_mm - chuteX + 22);
+    const chuteYTop = bd.y + 34;
+    const chuteH = 68;
+    el("rect", {
+      x: toSvgX(chuteX), y: toSvgY(chuteYTop),
+      width: chuteW, height: chuteH, rx: 5,
+      fill: "rgba(255, 140, 36, 0.08)", stroke: "rgba(251, 191, 36, 0.72)",
+      "stroke-width": 1.4, "stroke-dasharray": "4 2.5"
+    }, layerBg);
+    // Open throat slot on left side of basket facing file h
+    el("line", {
+      x1: toSvgX(chuteX), y1: toSvgY(bd.y + 15),
+      x2: toSvgX(chuteX), y2: toSvgY(bd.y - 15),
+      stroke: "#0d141b", "stroke-width": 3.4
+    }, layerBg);
+    // Straight-in Y-aligned guide rail (approach <-> drop)
+    el("line", {
+      x1: toSvgX(ba.x), y1: toSvgY(ba.y),
+      x2: toSvgX(bd.x), y2: toSvgY(bd.y),
+      stroke: "rgba(251, 191, 36, 0.55)", "stroke-width": 1.2, "stroke-dasharray": "3 3"
+    }, layerBg);
+    el("circle", { cx: toSvgX(ba.x), cy: toSvgY(ba.y), r: 3.2, fill: "none", stroke: "#fbbf24", "stroke-width": 1.1 }, layerBg);
+    el("circle", { cx: toSvgX(bd.x), cy: toSvgY(bd.y), r: 4.0, fill: "rgba(251,191,36,0.22)", stroke: "#fbbf24", "stroke-width": 1.2 }, layerBg);
+    const bLbl1 = el("text", {
+      x: toSvgX(chuteX) + chuteW / 2, y: toSvgY(chuteYTop) - 5,
+      fill: "#fbbf24", "font-size": 7.5, "font-family": "monospace", "font-weight": "700", "text-anchor": "middle"
+    }, layerBg);
+    bLbl1.textContent = "CAPTURE BASKET";
+    const bLbl2 = el("text", {
+      x: toSvgX(chuteX) + chuteW / 2, y: toSvgY(chuteYTop) + chuteH + 10,
+      fill: "#8fa1b6", "font-size": 6.6, "font-family": "monospace", "text-anchor": "middle"
+    }, layerBg);
+    bLbl2.textContent = `DROP (${bd.x.toFixed(0)},${bd.y.toFixed(0)})`;
+    const bLbl3 = el("text", {
+      x: toSvgX(chuteX) + chuteW / 2, y: toSvgY(chuteYTop) + chuteH + 19,
+      fill: "#64788e", "font-size": 6.2, "font-family": "monospace", "text-anchor": "middle"
+    }, layerBg);
+    bLbl3.textContent = "STRAIGHT-IN +X ONLY";
+
+    // Park Zone outside the board
+    const pk = cal.park_mm;
+    el("rect", {
+      x: toSvgX(pk.x - 16), y: toSvgY(pk.y + 16),
+      width: 32, height: 32, rx: 4,
+      fill: "rgba(34, 211, 238, 0.08)", stroke: "rgba(34, 211, 238, 0.65)",
+      "stroke-width": 1.2, "stroke-dasharray": "3 2"
+    }, layerBg);
+    el("line", { x1: toSvgX(pk.x - 6), y1: toSvgY(pk.y), x2: toSvgX(pk.x + 6), y2: toSvgY(pk.y), stroke: "#22d3ee", "stroke-width": 0.9 }, layerBg);
+    el("line", { x1: toSvgX(pk.x), y1: toSvgY(pk.y - 6), x2: toSvgX(pk.x), y2: toSvgY(pk.y + 6), stroke: "#22d3ee", "stroke-width": 0.9 }, layerBg);
+    const pLbl = el("text", {
+      x: toSvgX(pk.x) + 21, y: toSvgY(pk.y) + 2.5,
+      fill: "#22d3ee", "font-size": 7.5, "font-family": "monospace", "font-weight": "700"
+    }, layerBg);
+    pLbl.textContent = `PARK (${pk.x.toFixed(0)},${pk.y.toFixed(0)})`;
+
+    // Gantry rails and magnet carriage
+    railY = el("line", { x1: ex, x2: ex + ew, y1: toSvgY(gantry.y), y2: toSvgY(gantry.y), stroke: "rgba(148,163,184,0.42)", "stroke-width": 3.5, "pointer-events": "none" }, layerGantry);
+    railX = el("line", { x1: toSvgX(gantry.x), x2: toSvgX(gantry.x), y1: ey, y2: ey + eh, stroke: "rgba(148,163,184,0.28)", "stroke-width": 2, "pointer-events": "none" }, layerGantry);
+
+    headGroup = el("g", { "pointer-events": "none" }, layerGantry);
+    heldLayer = el("g", {}, headGroup);
+    headMagGlow = el("circle", { cx: 0, cy: 0, r: 16, fill: "rgba(34,211,238,0.28)", stroke: "#22d3ee", "stroke-width": 1.6, filter: "url(#magGlow)", opacity: 0 }, headGroup);
+    headZRing = el("circle", { cx: 0, cy: 0, r: 13, fill: "rgba(15,23,42,0.45)", stroke: "#94a3b8", "stroke-width": 1.6, "stroke-dasharray": "4 2" }, headGroup);
+    headCore = el("circle", { cx: 0, cy: 0, r: 5.2, fill: "#475569", stroke: "#e2e8f0", "stroke-width": 1.1 }, headGroup);
+    headLabelBg = el("rect", { x: 14, y: -20, width: 64, height: 14, rx: 3, fill: "rgba(10,15,20,0.86)", stroke: "#334155", "stroke-width": 0.7 }, headGroup);
+    headLabel = el("text", { x: 18, y: -10.5, fill: "#e2e8f0", "font-size": 7, "font-family": "monospace", "font-weight": "700" }, headGroup);
+
+    renderGantry();
+    renderBoard();
+    renderTrail();
+  }
+
+  function renderGantry() {
+    if (!headGroup) return;
+    const gx = toSvgX(gantry.x);
+    const gy = toSvgY(gantry.y);
+    railY.setAttribute("y1", gy);
+    railY.setAttribute("y2", gy);
+    railX.setAttribute("x1", gx);
+    railX.setAttribute("x2", gx);
+    headGroup.setAttribute("transform", `translate(${gx.toFixed(1)}, ${gy.toFixed(1)})`);
+
+    headMagGlow.setAttribute("opacity", gantry.magnet ? "1" : "0");
+    headCore.setAttribute("fill", gantry.magnet ? "#22d3ee" : "#475569");
+
+    if (gantry.z === "PICKUP") {
+      headZRing.setAttribute("r", "15");
+      headZRing.setAttribute("stroke", "#fbbf24");
+      headZRing.setAttribute("stroke-width", "2.2");
+      headZRing.removeAttribute("stroke-dasharray");
+    } else if (gantry.z === "BASKET_RELEASE") {
+      headZRing.setAttribute("r", "16.5");
+      headZRing.setAttribute("stroke", "#ff8c24");
+      headZRing.setAttribute("stroke-width", "2.2");
+      headZRing.setAttribute("stroke-dasharray", "3 2");
+    } else {
+      headZRing.setAttribute("r", "11.5");
+      headZRing.setAttribute("stroke", "#94a3b8");
+      headZRing.setAttribute("stroke-width", "1.4");
+      headZRing.setAttribute("stroke-dasharray", "4 2");
+    }
+
+    const zCode = gantry.z === "PICKUP" ? "DWN" : gantry.z === "BASKET_RELEASE" ? "REL" : "UP";
+    const lbl = `${zCode} ${gantry.magnet ? "MAG+" : "MAG-"}`;
+    headLabel.textContent = lbl;
+    headLabel.setAttribute("fill", gantry.magnet ? "#22d3ee" : "#cbd5e1");
+    // Flip label left if near right edge
+    const flip = gx > 355;
+    headLabelBg.setAttribute("x", flip ? "-74" : "14");
+    headLabel.setAttribute("x", flip ? "-70" : "18");
+    headLabelBg.setAttribute("width", "54");
+
+    heldLayer.innerHTML = "";
+    if (heldPiece && heldPiece !== ".") {
+      const icon = makePieceSvg(heldPiece, 30);
+      if (icon) {
+        icon.setAttribute("x", "-15");
+        icon.setAttribute("y", "-15");
+        icon.setAttribute("opacity", "0.95");
+        heldLayer.appendChild(icon);
+      }
+    }
+
+    telX.textContent = `${gantry.x.toFixed(1)} mm`;
+    telY.textContent = `${gantry.y.toFixed(1)} mm`;
+    telZ.textContent = gantry.z;
+    telZ.className = "t-val" + (gantry.z === "PICKUP" ? " z-down" : gantry.z === "BASKET_RELEASE" ? " z-rel" : "");
+    telMag.textContent = gantry.magnet ? "ON" : "OFF";
+    telMag.className = "t-val" + (gantry.magnet ? " mag-on" : "");
+  }
+
+  function renderTrail() {
+    if (!layerTrail) return;
+    layerTrail.innerHTML = "";
+    const moves = trailWaypoints.filter(w => w.op === "MOVE_XY");
+    if (moves.length === 0) return;
+
+    for (let i = 1; i < moves.length; i++) {
+      const a = moves[i - 1];
+      const b = moves[i];
+      const isBasketSeg =
+        Math.abs(a.x - cal.basket_drop_mm.x) < 1 || Math.abs(b.x - cal.basket_drop_mm.x) < 1;
+      el("line", {
+        x1: toSvgX(a.x), y1: toSvgY(a.y),
+        x2: toSvgX(b.x), y2: toSvgY(b.y),
+        stroke: isBasketSeg ? "#fbbf24" : "#22d3ee",
+        "stroke-width": isBasketSeg ? 2.2 : 1.5,
+        "stroke-opacity": isBasketSeg ? 0.9 : 0.55,
+        "stroke-dasharray": isBasketSeg ? "none" : "4 3",
+        "pointer-events": "none"
+      }, layerTrail);
+    }
+    for (const m of moves) {
+      el("circle", {
+        cx: toSvgX(m.x), cy: toSvgY(m.y), r: 2.3,
+        fill: Math.abs(m.x - cal.basket_drop_mm.x) < 1 ? "#fbbf24" : "#22d3ee",
+        opacity: 0.85, "pointer-events": "none"
+      }, layerTrail);
+    }
+  }
+
+  function getLegalTargetsFrom(fromSq) {
+    if (!serverState || !serverState.legal_moves) return new Set();
+    const fromName = cellName(fromSq);
+    const out = new Set();
+    for (const u of serverState.legal_moves) {
+      if (u.startsWith(fromName)) {
+        const to = parseCell(u.slice(2, 4));
+        if (to >= 0) out.add(to);
+      }
+    }
+    return out;
+  }
+
+  function renderBasketPieces() {
+    if (!layerBasketPieces) return;
+    layerBasketPieces.innerHTML = "";
+    const allDropped = [...displayCapHuman, ...displayCapRobot, ...basketDroppedAnim];
+    // Show inside the basket chute hopper
+    const chuteX = cal.a1_mm.x - 17.5 + 8 * 35 + 6;
+    const baseY = cal.basket_drop_mm.y + 24;
+    const cols = 3;
+    const shown = allDropped.slice(-9);
+    shown.forEach((ch, idx) => {
+      const col = idx % cols;
+      const row = Math.floor(idx / cols);
+      const px = toSvgX(chuteX + 4 + col * 12);
+      const py = toSvgY(baseY - row * 16);
+      const icon = makePieceSvg(ch, 14);
+      if (icon) {
+        icon.setAttribute("x", px);
+        icon.setAttribute("y", py);
+        icon.setAttribute("opacity", "0.92");
+        layerBasketPieces.appendChild(icon);
+      }
+    });
+    basketCountEl.textContent = `Basket: ${allDropped.length}`;
+  }
+
+  function renderBoard() {
+    if (!layerHighlights || !layerPieces || !layerOverlay) return;
+    layerHighlights.innerHTML = "";
+    layerPieces.innerHTML = "";
+    layerOverlay.innerHTML = "";
+
+    const sqSize = Math.abs(cal.step_file_mm.x || 35);
+    const half = sqSize / 2;
+
+    // Preview board applies staged human move locally (never commits until PRESS MOVE + GameFsm!)
+    const boardView = displayBoard.slice();
+    if (stagedMove && !isAnimating) {
+      const fp = boardView[stagedMove.fromSq];
+      if (fp && fp !== ".") {
+        // Handle castling rook preview for visual clarity
+        if (fp === "K" && stagedMove.from === "e1" && stagedMove.to === "g1") {
+          boardView[5] = boardView[7]; boardView[7] = ".";
+        } else if (fp === "K" && stagedMove.from === "e1" && stagedMove.to === "c1") {
+          boardView[3] = boardView[0]; boardView[0] = ".";
+        }
+        // Handle en passant preview
+        if (fp === "P" && Math.abs((stagedMove.toSq & 7) - (stagedMove.fromSq & 7)) === 1 && boardView[stagedMove.toSq] === ".") {
+          const capIdx = stagedMove.toSq - 8;
+          if (capIdx >= 0 && boardView[capIdx] === "p") boardView[capIdx] = ".";
+        }
+        boardView[stagedMove.toSq] = fp;
+        boardView[stagedMove.fromSq] = ".";
+      }
+    }
+
+    // Last AI move highlight
+    if (serverState && serverState.ai_move && !stagedMove) {
+      for (const s of [serverState.ai_move.from_sq, serverState.ai_move.to_sq]) {
+        const c = squareCenterMm(s);
+        el("rect", {
+          x: toSvgX(c.x - half) + 0.8, y: toSvgY(c.y + half) + 0.8,
+          width: sqSize - 1.6, height: sqSize - 1.6,
+          fill: "rgba(255, 140, 36, 0.16)", stroke: "rgba(255, 140, 36, 0.55)",
+          "stroke-width": 1.2, "pointer-events": "none"
+        }, layerHighlights);
+      }
+    }
+
+    // Check highlight on White king
+    if (serverState && serverState.in_check && serverState.side_to_move === "w") {
+      const kIdx = boardView.indexOf("K");
+      if (kIdx >= 0) {
+        const c = squareCenterMm(kIdx);
+        el("rect", {
+          x: toSvgX(c.x - half) + 0.8, y: toSvgY(c.y + half) + 0.8,
+          width: sqSize - 1.6, height: sqSize - 1.6,
+          fill: "rgba(244, 63, 94, 0.34)", stroke: "#f43f5e",
+          "stroke-width": 1.8, "pointer-events": "none"
+        }, layerHighlights);
+      }
+    }
+
+    // Staged move highlight
+    if (stagedMove && !isAnimating) {
+      const cf = squareCenterMm(stagedMove.fromSq);
+      const ct = squareCenterMm(stagedMove.toSq);
+      el("rect", {
+        x: toSvgX(cf.x - half) + 1.2, y: toSvgY(cf.y + half) + 1.2,
+        width: sqSize - 2.4, height: sqSize - 2.4,
+        fill: "rgba(236, 72, 184, 0.14)", stroke: "#fbbf24",
+        "stroke-width": 1.4, "stroke-dasharray": "3 2", "pointer-events": "none"
+      }, layerHighlights);
+      el("rect", {
+        x: toSvgX(ct.x - half) + 1.2, y: toSvgY(ct.y + half) + 1.2,
+        width: sqSize - 2.4, height: sqSize - 2.4,
+        fill: stagedMove.illegal ? "rgba(244, 63, 94, 0.25)" : "rgba(251, 191, 36, 0.2)",
+        stroke: stagedMove.illegal ? "#f43f5e" : "#fbbf24",
+        "stroke-width": 1.8, "pointer-events": "none"
+      }, layerHighlights);
+    }
+
+    // Selected square & legal move dots
+    if (selectedSq >= 0 && !stagedMove && !isAnimating) {
+      const cs = squareCenterMm(selectedSq);
+      el("rect", {
+        x: toSvgX(cs.x - half) + 1, y: toSvgY(cs.y + half) + 1,
+        width: sqSize - 2, height: sqSize - 2,
+        fill: "rgba(236, 72, 184, 0.26)", stroke: "#ec48b8",
+        "stroke-width": 1.7, "pointer-events": "none"
+      }, layerHighlights);
+
+      const targets = getLegalTargetsFrom(selectedSq);
+      for (const tSq of targets) {
+        const ct = squareCenterMm(tSq);
+        if (boardView[tSq] === ".") {
+          el("circle", {
+            cx: toSvgX(ct.x), cy: toSvgY(ct.y), r: 5,
+            fill: "rgba(74, 222, 128, 0.65)", "pointer-events": "none"
+          }, layerHighlights);
+        } else {
+          el("circle", {
+            cx: toSvgX(ct.x), cy: toSvgY(ct.y), r: 14,
+            fill: "none", stroke: "rgba(244, 63, 94, 0.85)", "stroke-width": 2.4, "pointer-events": "none"
+          }, layerHighlights);
+        }
+      }
+    }
+
+    // Pieces
+    const showCam = camOverlayChk.checked;
+    for (let idx = 0; idx < 64; idx++) {
+      const ch = boardView[idx];
+      if (ch === ".") continue;
+      const c = squareCenterMm(idx);
+      if (showCam) {
+        const isW = ch === ch.toUpperCase();
+        const t = el("text", {
+          x: toSvgX(c.x), y: toSvgY(c.y) + 6,
+          fill: isW ? "#ec48b8" : "#ff8c24",
+          "font-size": 17, "font-family": "monospace", "font-weight": "900",
+          "text-anchor": "middle", "pointer-events": "none"
+        }, layerOverlay);
+        t.textContent = isW ? "M" : "O";
+        el("circle", {
+          cx: toSvgX(c.x), cy: toSvgY(c.y), r: 13,
+          fill: isW ? "rgba(236,72,184,0.14)" : "rgba(255,140,36,0.14)",
+          stroke: isW ? "#ec48b8" : "#ff8c24", "stroke-width": 1.2, "pointer-events": "none"
+        }, layerPieces);
+      } else {
+        const icon = makePieceSvg(ch, 31);
+        if (icon) {
+          icon.setAttribute("x", toSvgX(c.x) - 15.5);
+          icon.setAttribute("y", toSvgY(c.y) - 15.5);
+          icon.setAttribute("pointer-events", "none");
+          layerPieces.appendChild(icon);
+        }
+      }
+    }
+
+    renderBasketPieces();
+  }
+
+  function renderCapturedTray() {
+    capByHumanEl.innerHTML = "";
+    for (const ch of displayCapHuman) {
+      const icon = makePieceSvg(ch, 18);
+      if (icon) capByHumanEl.appendChild(icon);
+    }
+    capByRobotEl.innerHTML = "";
+    for (const ch of displayCapRobot) {
+      const icon = makePieceSvg(ch, 18);
+      if (icon) capByRobotEl.appendChild(icon);
+    }
+  }
+
+  function renderWaypointsTable() {
+    wpBody.innerHTML = "";
+    wpCount.textContent = String(lastWaypoints.length);
+    lastWaypoints.forEach((w, idx) => {
+      const tr = document.createElement("tr");
+      const isBasket = Math.abs(w.x - cal.basket_drop_mm.x) < 1 && Math.abs(w.y - cal.basket_drop_mm.y) < 1;
+      if (idx === activeWpIndex) tr.className = "active-wp";
+      else if (isBasket || w.z === "BASKET_RELEASE") tr.className = "basket-wp";
+      tr.innerHTML =
+        `<td>${w.index}</td>` +
+        `<td>${w.op}</td>` +
+        `<td>${w.x.toFixed(1)}</td>` +
+        `<td>${w.y.toFixed(1)}</td>` +
+        `<td>${w.z === "BASKET_RELEASE" ? "REL" : w.z === "PICKUP" ? "DWN" : "UP"}</td>` +
+        `<td>${w.magnet ? "ON" : "OFF"}</td>` +
+        `<td>${w.duration_ms || ""}</td>`;
+      wpBody.appendChild(tr);
+    });
+    if (activeWpIndex >= 0 && wpBody.children[activeWpIndex]) {
+      wpBody.children[activeWpIndex].scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function updateControls() {
+    const st = serverState ? serverState.state : "BOOT_SAFE";
+    const canPlay = (st === "HUMAN_TURN" || st === "CORRECT") && !isBusy && !isAnimating;
+    const isOver = st === "GAME_OVER";
+
+    stateChip.textContent = st;
+    stateChip.className = "chip state" +
+      (isOver ? " over" : (st === "CORRECT" || st === "MANUAL_ASSIST" || st === "FAULT" ? " warn" : ""));
+
+    scanChip.textContent = `SCAN #${serverState ? serverState.last_scan_id : 0}`;
+    faultLabel.textContent = `FAULT: ${serverState ? serverState.fault : "NONE"}`;
+    faultLabel.style.color = (serverState && serverState.fault !== "NONE") ? "var(--amber)" : "var(--dim)";
+
+    statusDot.className = "brand-dot" + (isBusy || isAnimating ? " busy" : (st === "FAULT" ? " err" : ""));
+
+    if (serverState) {
+      safetyChip.textContent = `FW valid=${serverState.firmware_default_valid} · Sim test cal`;
+      fenText.textContent = serverState.fen;
+      sideLabel.textContent = serverState.side_to_move === "w" ? "White to play" : "Black to play";
+    }
+
+    if (st === "HUMAN_TURN" || st === "CORRECT") {
+      turnBadge.className = "turn-badge" + (serverState && serverState.in_check ? " check" : "");
+      turnHeading.textContent = serverState && serverState.in_check ? "CHECK!" : (st === "CORRECT" ? "RETRY" : "YOUR TURN");
+      turnSub.textContent = stagedMove ? "Press MOVE" : "White (M)";
+    } else if (isAnimating) {
+      turnBadge.className = "turn-badge";
+      turnHeading.textContent = "MOVING";
+      turnSub.textContent = "Gantry active";
+    } else if (isOver) {
+      turnBadge.className = "turn-badge check";
+      turnHeading.textContent = "GAME OVER";
+      turnSub.textContent = serverState.game_over_reason;
+    } else if (st === "MANUAL_ASSIST" && serverState && serverState.awaiting_promotion) {
+      turnBadge.className = "turn-badge";
+      turnHeading.textContent = "PROMOTE";
+      turnSub.textContent = "Choose piece";
+    } else {
+      turnBadge.className = "turn-badge";
+      turnHeading.textContent = st;
+      turnSub.textContent = "Locked";
+    }
+
+    pressMoveBtn.disabled = !(canPlay && stagedMove !== null);
+    pressMoveBtn.className = "phys-btn" + (canPlay && stagedMove !== null ? " ready" : "");
+    cancelStageBtn.disabled = !(stagedMove !== null && !isBusy && !isAnimating);
+
+    if (stagedMove) {
+      stagedText.textContent = `Staged: ${stagedMove.from} → ${stagedMove.to}${stagedMove.illegal ? " (illegal test)" : ""}`;
+      stagedText.style.color = stagedMove.illegal ? "var(--red)" : "var(--amber)";
+      stageHint.textContent = "Press MOVE to scan";
+    } else if (canPlay) {
+      stagedText.textContent = "No move staged";
+      stagedText.style.color = "var(--muted)";
+      stageHint.textContent = st === "CORRECT" ? "Retry legal move" : "Click a White piece";
+    } else {
+      stagedText.textContent = isAnimating ? "Executing robot waypoints..." : st;
+      stagedText.style.color = "var(--dim)";
+      stageHint.textContent = isOver ? "Start a New Game" : "Robot busy";
+    }
+
+    clockDigits.textContent = formatClock(localClockMs);
+    clockDigits.className = "clock-digits" + (localClockMs < 30000 && st !== "BOOT_SAFE" ? " low" : "");
+    const running = localClockRunning && !isAnimating && !isBusy;
+    clockLed.className = "led" + (running ? " on" : "");
+    clockState.textContent = running ? "RUNNING" : "PAUSED";
+
+    document.querySelectorAll(".seg button[data-diff]").forEach(btn => {
+      btn.classList.toggle("active", btn.dataset.diff === difficulty);
+      btn.disabled = isBusy || isAnimating;
+    });
+    newGameBtn.disabled = isBusy || isAnimating;
+    resetBtn.disabled = isBusy || isAnimating;
+    injectBtn.disabled = !canPlay;
+
+    // Promotion modal
+    const showPromo = Boolean(serverState && serverState.awaiting_promotion && !isAnimating);
+    promoModal.classList.toggle("hidden", !showPromo);
+
+    updateLcd();
+  }
+
+  function onSquareClick(idx, ev) {
+    const st = serverState ? serverState.state : "BOOT_SAFE";
+    if ((st !== "HUMAN_TURN" && st !== "CORRECT") || isBusy || isAnimating) return;
+
+    if (stagedMove) {
+      // Clicking another square cancels staging if user wants to pick again
+      stagedMove = null;
+      selectedSq = -1;
+    }
+
+    const piece = displayBoard[idx];
+    const isOwnPiece = piece !== "." && piece === piece.toUpperCase();
+
+    if (selectedSq < 0) {
+      if (isOwnPiece) {
+        selectedSq = idx;
+      }
+      renderBoard();
+      updateControls();
+      return;
+    }
+
+    if (idx === selectedSq) {
+      selectedSq = -1;
+      renderBoard();
+      updateControls();
+      return;
+    }
+
+    // Shift+Click allows staging an arbitrary (possibly illegal) move to test FSM CORRECT rejection
+    const targets = getLegalTargetsFrom(selectedSq);
+    if (ev.shiftKey) {
+      stageMove(selectedSq, idx, !targets.has(idx));
+      return;
+    }
+
+    if (targets.has(idx)) {
+      stageMove(selectedSq, idx, false);
+      return;
+    }
+
+    if (isOwnPiece) {
+      selectedSq = idx;
+    } else {
+      showToast("Illegal square — Shift+Click to test FSM CORRECT rejection", true);
+    }
+    renderBoard();
+    updateControls();
+  }
+
+  function stageMove(fromSq, toSq, illegal = false) {
+    const from = cellName(fromSq);
+    const to = cellName(toSq);
+    stagedMove = { fromSq, toSq, from, to, uci: from + to, illegal };
+    selectedSq = -1;
+    renderBoard();
+    updateControls();
+    if (autoScanChk.checked && !illegal) {
+      submitStagedMove();
+    }
+  }
+
+  function logEventArtifacts(ev) {
+    if (ev.fsm_trace && ev.fsm_trace.length) {
+      const chain = ev.fsm_trace.map(x => x.state).join(" → ");
+      addLog("fsm", `[FSM] ${chain}`);
+    }
+    if (ev.uart_log && ev.uart_log.length) {
+      for (const u of ev.uart_log) {
+        addLog(u.dir === "TX" ? "tx" : "rx", `[${u.dir} ${u.dir === "TX" ? "-> CAM" : "<- CAM"}] ${u.line}`);
+      }
+    }
+    if (ev.human_move) {
+      const hm = ev.human_move;
+      addLog("fsm", `[HUMAN] ${hm.uci}${hm.is_capture ? " (capture " + hm.capture_sq_name + ")" : ""}${hm.is_castling ? " (castling)" : ""}${hm.is_en_passant ? " (en passant)" : ""}${hm.is_promotion ? " (promo)" : ""}`);
+    }
+    if (ev.move_accepted === false) {
+      addLog("err", `[VALIDATE] NO_MATCH -> CORRECT (${ev.prompt})`);
+    }
+    if (ev.ai_move) {
+      const am = ev.ai_move;
+      addLog("ai", `[AI ${ev.difficulty}] ${am.uci} in ${ev.ai_elapsed_ms}ms${am.is_capture ? " (captures " + am.captured_piece + " on " + am.capture_sq_name + ")" : ""}${am.is_castling ? " (castling)" : ""}${am.is_en_passant ? " (en passant)" : ""}`);
+    }
+    if (ev.waypoints && ev.waypoints.length) {
+      const last = ev.waypoints[ev.waypoints.length - 1];
+      addLog("act", `[MOCK] ${ev.waypoints.length} waypoints executed; parked (${last.x.toFixed(1)}, ${last.y.toFixed(1)}) magnet=${last.magnet ? "ON" : "OFF"}`);
+    }
+    if (!ev.ok && ev.error) {
+      addLog("err", `[ERR] ${ev.error}`);
+    }
+  }
+
+  function syncClockFromEvent(ev) {
+    localClockMs = ev.human_remaining_ms ?? localClockMs;
+    localClockRunning = Boolean(ev.clock_running);
+    lastClockTickPerf = performance.now();
+  }
+
+  function sleepMs(ms, token) {
+    return new Promise(resolve => {
+      setTimeout(() => resolve(token === animToken), Math.max(0, ms));
+    });
+  }
+
+  function animateXyTo(targetX, targetY, durationMs, token) {
+    return new Promise(resolve => {
+      const sx = gantry.x;
+      const sy = gantry.y;
+      const start = performance.now();
+      const dur = Math.max(20, durationMs);
+      function step(now) {
+        if (token !== animToken) { resolve(false); return; }
+        const t = Math.min(1, (now - start) / dur);
+        // Smooth ease-in-out cubic
+        const e = t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+        gantry.x = sx + (targetX - sx) * e;
+        gantry.y = sy + (targetY - sy) * e;
+        renderGantry();
+        if (t < 1) requestAnimationFrame(step);
+        else resolve(true);
+      }
+      requestAnimationFrame(step);
+    });
+  }
+
+  function nearestSquare(x, y) {
+    let best = -1, bestD = 12;
+    for (let i = 0; i < 64; i++) {
+      const c = squareCenterMm(i);
+      const d = Math.hypot(c.x - x, c.y - y);
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  async function playWaypointsAnimation(ev) {
+    const token = ++animToken;
+    isAnimating = true;
+    heldPiece = null;
+    basketDroppedAnim = [];
+    trailWaypoints = ev.waypoints.slice();
+    lastWaypoints = ev.waypoints.slice();
+    activeWpIndex = -1;
+
+    // Show board right after human move while gantry replays robot move
+    if (ev.board_after_human) {
+      displayBoard = ev.board_after_human.slice();
+    }
+    if (ev.human_move && ev.human_move.is_capture && ev.human_move.captured_piece) {
+      displayCapHuman = ev.captured_by_human.slice();
+    }
+    renderBoard();
+    renderCapturedTray();
+    renderTrail();
+    renderWaypointsTable();
+    updateControls();
+
+    const speed = parseFloat(speedSel.value) || 1;
+    const am = ev.ai_move;
+    let victimPicked = false;
+    let mainPicked = false;
+    let rookPicked = false;
+    let carryingKind = null; // "victim" | "main" | "rook"
+
+    for (let i = 0; i < ev.waypoints.length; i++) {
+      if (token !== animToken) return;
+      const wp = ev.waypoints[i];
+      activeWpIndex = i;
+      renderWaypointsTable();
+
+      if (wp.op === "MOVE_XY") {
+        const dist = Math.hypot(wp.x - gantry.x, wp.y - gantry.y);
+        const dur = Math.max(90, Math.min(720, dist * 3.0)) / speed;
+        const ok = await animateXyTo(wp.x, wp.y, dur, token);
+        if (!ok) return;
+      } else if (wp.op === "SERVO_TRAVEL" || wp.op === "SERVO_PICKUP" || wp.op === "SERVO_BASKET_RELEASE") {
+        gantry.z = wp.z;
+        renderGantry();
+        updateLcd();
+        if (!(await sleepMs(85 / speed, token))) return;
+      } else if (wp.op === "MAGNET_ON") {
+        gantry.magnet = true;
+        const sq = nearestSquare(wp.x, wp.y);
+        if (am && am.is_capture && !victimPicked && sq === am.capture_sq) {
+          heldPiece = displayBoard[sq] !== "." ? displayBoard[sq] : am.captured_piece;
+          displayBoard[sq] = ".";
+          victimPicked = true;
+          carryingKind = "victim";
+        } else if (am && !mainPicked && sq === am.from_sq) {
+          heldPiece = displayBoard[sq] !== "." ? displayBoard[sq] : am.piece;
+          displayBoard[sq] = ".";
+          mainPicked = true;
+          carryingKind = "main";
+        } else if (am && am.is_castling && !rookPicked && sq === am.rook_from_sq) {
+          heldPiece = displayBoard[sq] !== "." ? displayBoard[sq] : "r";
+          displayBoard[sq] = ".";
+          rookPicked = true;
+          carryingKind = "rook";
+        }
+        renderBoard();
+        renderGantry();
+        updateLcd();
+        if (!(await sleepMs(90 / speed, token))) return;
+      } else if (wp.op === "MAGNET_OFF") {
+        gantry.magnet = false;
+        const nearBasket = Math.hypot(wp.x - cal.basket_drop_mm.x, wp.y - cal.basket_drop_mm.y) < 14;
+        if (heldPiece) {
+          if (carryingKind === "victim" || nearBasket) {
+            basketDroppedAnim.push(heldPiece);
+          } else if (carryingKind === "main" && am) {
+            displayBoard[am.to_sq] = am.is_promotion && am.promotion_piece ? am.promotion_piece : heldPiece;
+          } else if (carryingKind === "rook" && am) {
+            displayBoard[am.rook_to_sq] = heldPiece;
+          }
+          heldPiece = null;
+          carryingKind = null;
+        }
+        renderBoard();
+        renderGantry();
+        updateLcd();
+        if (!(await sleepMs(90 / speed, token))) return;
+      } else if (wp.op === "WAIT_SETTLE") {
+        if (!(await sleepMs(Math.min(wp.duration_ms || 80, 190) / speed, token))) return;
+      }
+    }
+
+    // Finalize strictly to verified confirmedBoard from GameFsm
+    isAnimating = false;
+    activeWpIndex = -1;
+    heldPiece = null;
+    basketDroppedAnim = [];
+    displayBoard = ev.board.slice();
+    displayCapHuman = (ev.captured_by_human || []).slice();
+    displayCapRobot = (ev.captured_by_robot || []).slice();
+    gantry = {
+      x: ev.gantry.x,
+      y: ev.gantry.y,
+      z: ev.gantry.z,
+      magnet: ev.gantry.magnet
+    };
+    syncClockFromEvent(ev);
+    renderBoard();
+    renderCapturedTray();
+    renderGantry();
+    renderWaypointsTable();
+    updateControls();
+  }
+
+  async function sendCmd(payload) {
+    isBusy = true;
+    updateControls();
+    try {
+      const res = await fetch("/api/cmd", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+      const ev = await res.json();
+      if (!res.ok || !ev.ok) {
+        addLog("err", `[ERR] ${ev.error || "Request failed"}`);
+        showToast(ev.error || "Command failed", true);
+        isBusy = false;
+        updateControls();
+        return null;
+      }
+
+      const calChanged = ev.calibration && (
+        ev.calibration.max_x_mm !== cal.max_x_mm ||
+        ev.calibration.basket_drop_mm.x !== cal.basket_drop_mm.x
+      );
+      if (ev.calibration) {
+        cal = ev.calibration;
+        if (calChanged) buildScene();
+      }
+
+      serverState = ev;
+      difficulty = ev.difficulty || difficulty;
+      if (ev.ai_elapsed_ms > 0 || ev.ai_move) {
+        aiTimeLabel.textContent = `AI: ${ev.ai_move ? ev.ai_move.uci : "—"} (${ev.ai_elapsed_ms}ms)`;
+      }
+      if (ev.human_move && ev.ai_move) {
+        lastMoveLabel.textContent = `${ev.human_move.uci} / ${ev.ai_move.uci}`;
+      } else if (ev.human_move) {
+        lastMoveLabel.textContent = ev.human_move.uci;
+      } else if (ev.cmd === "start" || ev.cmd === "reset") {
+        lastMoveLabel.textContent = ev.cmd === "start" ? "Game Started" : "Locked (BOOT_SAFE)";
+      }
+
+      logEventArtifacts(ev);
+      isBusy = false;
+
+      if (ev.waypoints && ev.waypoints.length > 0) {
+        await playWaypointsAnimation(ev);
+      } else {
+        animToken++;
+        isAnimating = false;
+        heldPiece = null;
+        basketDroppedAnim = [];
+        displayBoard = ev.board.slice();
+        displayCapHuman = (ev.captured_by_human || []).slice();
+        displayCapRobot = (ev.captured_by_robot || []).slice();
+        if (ev.cmd === "start" || ev.cmd === "reset") {
+          trailWaypoints = [];
+          lastWaypoints = [];
+          activeWpIndex = -1;
+          renderTrail();
+          renderWaypointsTable();
+        }
+        gantry = {
+          x: ev.gantry.x,
+          y: ev.gantry.y,
+          z: ev.gantry.z,
+          magnet: ev.gantry.magnet
+        };
+        syncClockFromEvent(ev);
+        renderBoard();
+        renderCapturedTray();
+        renderGantry();
+        updateControls();
+      }
+
+      if (ev.move_accepted === false) {
+        showToast("Illegal / unmatched scan — FSM entered CORRECT", true);
+      }
+      return ev;
+    } catch (err) {
+      addLog("err", `[NET] ${err.message}`);
+      showToast("Bridge connection error", true);
+      isBusy = false;
+      updateControls();
+      return null;
+    }
+  }
+
+  async function submitStagedMove() {
+    if (!stagedMove || isBusy || isAnimating) return;
+    const uci = stagedMove.uci;
+    stagedMove = null;
+    selectedSq = -1;
+    await sendCmd({ cmd: "move", uci });
+  }
+
+  function buildPromoModal() {
+    const pieces = [
+      { code: "q", glyph: "Q", label: "Queen (Q)" },
+      { code: "r", glyph: "R", label: "Rook (R)" },
+      { code: "b", glyph: "B", label: "Bishop (B)" },
+      { code: "n", glyph: "N", label: "Knight (N)" }
+    ];
+    promoChoices.innerHTML = "";
+    for (const p of pieces) {
+      const btn = document.createElement("button");
+      btn.className = "promo-btn";
+      const icon = makePieceSvg(p.glyph, 38);
+      if (icon) btn.appendChild(icon);
+      const sp = document.createElement("span");
+      sp.textContent = p.label;
+      btn.appendChild(sp);
+      btn.addEventListener("click", () => {
+        promoModal.classList.add("hidden");
+        sendCmd({ cmd: "promote", piece: p.code });
+      });
+      promoChoices.appendChild(btn);
+    }
+  }
+
+  // Event listeners
+  pressMoveBtn.addEventListener("click", submitStagedMove);
+  cancelStageBtn.addEventListener("click", () => {
+    stagedMove = null;
+    selectedSq = -1;
+    renderBoard();
+    updateControls();
+  });
+  camOverlayChk.addEventListener("change", renderBoard);
+
+  document.querySelectorAll(".seg button[data-diff]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      difficulty = btn.dataset.diff;
+      updateControls();
+    });
+  });
+
+  newGameBtn.addEventListener("click", () => {
+    stagedMove = null;
+    selectedSq = -1;
+    addLog("sys", `--- Starting new game (${difficulty}) ---`);
+    sendCmd({ cmd: "start", difficulty });
+  });
+
+  resetBtn.addEventListener("click", () => {
+    stagedMove = null;
+    selectedSq = -1;
+    addLog("sys", "--- Reset to BOOT_SAFE (actuation locked) ---");
+    sendCmd({ cmd: "reset" });
+  });
+
+  injectBtn.addEventListener("click", () => {
+    const val = uciInput.value.trim().toLowerCase();
+    if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(val)) {
+      showToast("Enter valid UCI (e.g. e2e4, e2e5, e7e8)", true);
+      return;
+    }
+    const f = parseCell(val.slice(0, 2));
+    const t = parseCell(val.slice(2, 4));
+    const isLegal = Boolean(serverState && serverState.legal_moves && serverState.legal_moves.some(m => m.startsWith(val.slice(0, 4))));
+    stagedMove = { fromSq: f, toSq: t, from: val.slice(0, 2), to: val.slice(2, 4), uci: val, illegal: !isLegal };
+    selectedSq = -1;
+    uciInput.value = "";
+    renderBoard();
+    updateControls();
+  });
+  uciInput.addEventListener("keydown", ev => {
+    if (ev.key === "Enter") injectBtn.click();
+  });
+
+  copyFenBtn.addEventListener("click", () => {
+    if (navigator.clipboard && serverState) {
+      navigator.clipboard.writeText(serverState.fen).then(() => showToast("FEN copied"));
+    }
+  });
+
+  tabLogBtn.addEventListener("click", () => {
+    tabLogBtn.classList.add("active");
+    tabWpBtn.classList.remove("active");
+    logPane.classList.remove("hidden");
+    wpPane.classList.add("hidden");
+  });
+  tabWpBtn.addEventListener("click", () => {
+    tabWpBtn.classList.add("active");
+    tabLogBtn.classList.remove("active");
+    wpPane.classList.remove("hidden");
+    logPane.classList.add("hidden");
+  });
+
+  // Smooth local countdown synced to GameFsm human clock
+  setInterval(() => {
+    const now = performance.now();
+    const dt = now - lastClockTickPerf;
+    lastClockTickPerf = now;
+    if (localClockRunning && !isBusy && !isAnimating) {
+      localClockMs = Math.max(0, localClockMs - dt);
+      clockDigits.textContent = formatClock(localClockMs);
+      clockDigits.className = "clock-digits" + (localClockMs < 30000 ? " low" : "");
+      updateLcd();
+    }
+  }, 200);
+
+  // Periodically poll real GameFsm clock/timeout state
+  setInterval(async () => {
+    if (isBusy || isAnimating || !serverState) return;
+    if (!serverState.clock_running) return;
+    try {
+      const res = await fetch("/api/state");
+      const ev = await res.json();
+      if (!ev || ev.busy || !ev.ok) return;
+      if (ev.state === "GAME_OVER" && serverState.state !== "GAME_OVER") {
+        serverState = ev;
+        logEventArtifacts(ev);
+        syncClockFromEvent(ev);
+        updateControls();
+      } else {
+        localClockMs = ev.human_remaining_ms;
+        localClockRunning = Boolean(ev.clock_running);
+        lastClockTickPerf = performance.now();
+      }
+    } catch (_) {
+      // Ignore transient poll glitches
+    }
+  }, 1000);
+
+  // Initialize
+  buildPromoModal();
+  buildScene();
+  updateControls();
+  addLog("sys", "Rev D Simulator initialized. Auto-starting MEDIUM game via sim_bridge.exe...");
+  sendCmd({ cmd: "start", difficulty: "MEDIUM" });
+})();
+</script>
+</body>
+</html>
