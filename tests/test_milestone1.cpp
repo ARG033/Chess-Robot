@@ -1,7 +1,9 @@
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
+#include "chess/chess_ai_wrapper.h"
 #include "chess/chess_rules_wrapper.h"
 #include "motion/calibration.h"
 #include "motion/mock_actuator.h"
@@ -469,14 +471,177 @@ bool testRulesWrapperProjectionAndMatcher() {
   return true;
 }
 
+uint32_t hostNowMs() {
+  using Clock = std::chrono::steady_clock;
+  static const Clock::time_point kEpoch = Clock::now();
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - kEpoch);
+  return static_cast<uint32_t>(elapsed.count());
+}
+
+uint32_t g_fake_clock_ms = 0;
+uint32_t fakeAdvancingNowMs() {
+  const uint32_t t = g_fake_clock_ms;
+  g_fake_clock_ms += 25;  // Hits max_time_ms=50 on callback #2
+  return t;
+}
+
+void countWatchdogFeed(void* userdata) {
+  uint32_t* count = static_cast<uint32_t*>(userdata);
+  if (count != nullptr) {
+    ++(*count);
+  }
+}
+
+bool isLegalThcMove(const thc::ChessRules& pos, thc::Move mv) {
+  thc::ChessRules copy = pos;
+  thc::MOVELIST legal;
+  copy.GenLegalMoveList(&legal);
+  for (int i = 0; i < legal.count; ++i) {
+    if (legal.moves[i] == mv) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Check 4: Calibrated AI (mcu-max)
+bool testCheck4CalibratedAi() {
+  using namespace chess_robot::chess;
+
+  // Prepare position after 1. e4 (Black to move)
+  thc::ChessRules after_e4;
+  thc::Move e2e4;
+  CHECK(e2e4.TerseIn(&after_e4, "e2e4"));
+  after_e4.PlayMove(e2e4);
+
+  char fen_before[128];
+  char fen_after[128];
+  CHECK(exportFen(after_e4, fen_before, sizeof(fen_before)));
+
+  // 1. DETERMINISTIC_TEST returns e7e5
+  {
+    AiConfig cfg;
+    cfg.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    const AiResult res = chooseBestMove(after_e4, cfg);
+    char uci[6];
+    CHECK(res.has_move && !res.used_fallback && !res.timed_out && !res.fen_failed);
+    formatMoveUci(res.move, uci);
+    CHECK(std::strcmp(uci, "e7e5") == 0);
+    CHECK(isLegalThcMove(after_e4, res.move));
+    CHECK(exportFen(after_e4, fen_after, sizeof(fen_after)));
+    CHECK(std::strcmp(fen_before, fen_after) == 0);
+  }
+
+  // 2. EASY (150/2), MEDIUM (2000/4), HARD (16000/8)
+  const AiDifficulty presets[] = {
+      AiDifficulty::EASY,
+      AiDifficulty::MEDIUM,
+      AiDifficulty::HARD,
+  };
+  const char* names[] = {"EASY", "MEDIUM", "HARD"};
+  for (size_t i = 0; i < 3; ++i) {
+    uint32_t wdt_feeds = 0;
+    AiConfig cfg;
+    cfg.difficulty = presets[i];
+    cfg.max_time_ms = 5000;
+    cfg.now_ms = &hostNowMs;
+    cfg.watchdog_feed = &countWatchdogFeed;
+    cfg.userdata = &wdt_feeds;
+
+    const AiPresetParams p = getAiPresetParams(presets[i]);
+    const AiResult res = chooseBestMove(after_e4, cfg);
+    char uci[6];
+    CHECK(res.has_move && !res.fen_failed && !res.timed_out);
+    CHECK(!res.used_fallback);
+    CHECK(isLegalThcMove(after_e4, res.move));
+    CHECK(res.callback_ticks > 0 && wdt_feeds == res.callback_ticks);
+    CHECK(res.elapsed_ms < cfg.max_time_ms);
+
+    // Confirm confirmedBoard was never mutated
+    CHECK(exportFen(after_e4, fen_after, sizeof(fen_after)));
+    CHECK(std::strcmp(fen_before, fen_after) == 0);
+
+    formatMoveUci(res.move, uci);
+    std::printf("  [AI] %s (nodes<=%lu, depth<=%lu): move=%s, ticks=%lu, elapsed=%lums\n",
+                names[i],
+                static_cast<unsigned long>(p.node_max),
+                static_cast<unsigned long>(p.depth_max),
+                uci,
+                static_cast<unsigned long>(res.callback_ticks),
+                static_cast<unsigned long>(res.elapsed_ms));
+  }
+
+  // 3a. Callback node-cap abort returns a valid fallback move
+  {
+    uint32_t wdt_feeds = 0;
+    AiConfig cfg;
+    cfg.difficulty = AiDifficulty::HARD;
+    cfg.max_time_ms = 5000;
+    cfg.max_callback_ticks = 5;
+    cfg.watchdog_feed = &countWatchdogFeed;
+    cfg.userdata = &wdt_feeds;
+
+    const AiResult res = chooseBestMove(after_e4, cfg);
+    CHECK(res.has_move && res.timed_out && res.used_fallback);
+    CHECK(isLegalThcMove(after_e4, res.move));
+    CHECK(res.callback_ticks >= 5 && wdt_feeds == res.callback_ticks);
+  }
+
+  // 3b. Time-cap abort (rollover-safe clock) returns a valid fallback move
+  {
+    g_fake_clock_ms = UINT32_MAX - 10U;  // Exercises uint32_t wraparound
+    AiConfig cfg;
+    cfg.difficulty = AiDifficulty::HARD;
+    cfg.max_time_ms = 50;
+    cfg.now_ms = &fakeAdvancingNowMs;
+
+    const AiResult res = chooseBestMove(after_e4, cfg);
+    CHECK(res.has_move && res.timed_out && res.used_fallback);
+    CHECK(isLegalThcMove(after_e4, res.move));
+    CHECK(res.elapsed_ms >= 50);
+  }
+
+  // 4. Pawn-promotion mapping from mcu-max -> thc (always promotes to Queen)
+  {
+    thc::ChessRules promo_pos;
+    CHECK(promo_pos.Forsyth("8/4P3/8/8/8/8/k6K/8 w - - 0 1"));
+
+    mcumax_move raw_promo;
+    raw_promo.from = MCUMAX_SQUARE(4, 6);  // e7
+    raw_promo.to = MCUMAX_SQUARE(4, 7);    // e8
+    thc::Move mapped;
+    char uci[6];
+    CHECK(mapMcumaxMoveToThc(promo_pos, raw_promo, mapped));
+    CHECK(mapped.special == thc::SPECIAL_PROMOTION_QUEEN);
+    formatMoveUci(mapped, uci);
+    CHECK(std::strcmp(uci, "e7e8q") == 0);
+    CHECK(isLegalThcMove(promo_pos, mapped));
+
+    // Also run mcu-max search on the promotion position (no-hash default)
+    AiConfig cfg;
+    cfg.difficulty = AiDifficulty::EASY;
+    cfg.max_time_ms = 2000;
+    cfg.now_ms = &hostNowMs;
+    const AiResult res = chooseBestMove(promo_pos, cfg);
+    CHECK(res.has_move && !res.timed_out && isLegalThcMove(promo_pos, res.move));
+    formatMoveUci(res.move, uci);
+    std::printf("  [AI] Promotion test position reply: %s\n", uci);
+  }
+
+  std::printf("[PASS] Check 4: Calibrated AI (DETERMINISTIC_TEST, EASY, MEDIUM, HARD, abort/fallback, promotion)\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
-  std::printf("=== Chess Robot Milestone 1 Host Tests (Step 2) ===\n");
+  std::printf("=== Chess Robot Milestone 1 Host Tests (Step 3) ===\n");
   const bool ok = testPinConstantsRevD() &&
                   testCheck1SafetyLockout() &&
                   testCheck2PerftAccuracy() &&
                   testCheck3ProtocolRejection() &&
+                  testCheck4CalibratedAi() &&
                   testWaypointPlannerPrimitives() &&
                   testRulesWrapperProjectionAndMatcher();
   std::printf("Assertions: %d run, %d failed\n", g_tests_run, g_tests_failed);
