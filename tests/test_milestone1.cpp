@@ -5,6 +5,7 @@
 
 #include "chess/chess_ai_wrapper.h"
 #include "chess/chess_rules_wrapper.h"
+#include "fsm/game_fsm.h"
 #include "motion/calibration.h"
 #include "motion/mock_actuator.h"
 #include "motion/waypoint_planner.h"
@@ -633,17 +634,350 @@ bool testCheck4CalibratedAi() {
   return true;
 }
 
+bool helperSetupToHumanTurn(chess_robot::fsm::GameFsm& fsm,
+                            uint32_t& now_ms,
+                            bool print_transcript) {
+  using namespace chess_robot::fsm;
+  using namespace chess_robot::protocol;
+  using namespace chess_robot::chess;
+
+  CHECK(fsm.state() == FsmState::BOOT_SAFE);
+  fsm.tick(now_ms);
+  CHECK(fsm.state() == FsmState::NEED_REFERENCE);
+  CHECK(!fsm.isHumanClockRunning());
+
+  CHECK(fsm.confirmReference(now_ms));
+  CHECK(fsm.state() == FsmState::VERIFY_SETUP);
+
+  char out_cmd[32];
+  CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+  if (print_transcript) {
+    std::printf("  [TX -> CAM] %s", out_cmd);
+  }
+  char setup_cells[65];
+  projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, setup_cells);
+  char frame[kMaxLineLen + 1];
+  CHECK(formatBoard(fsm.lastScanId(), setup_cells, 99, frame, sizeof(frame)));
+  if (print_transcript) {
+    std::printf("  [RX <- CAM] %s", frame);
+  }
+  CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+  CHECK(fsm.state() == FsmState::HUMAN_TURN);
+  CHECK(fsm.isHumanClockRunning());
+  return true;
+}
+
+// Check 5: Full Dry-Run Vertical Slice with sample transcript
+bool testCheck5DryRunVerticalSlice() {
+  using namespace chess_robot::fsm;
+  using namespace chess_robot::protocol;
+  using namespace chess_robot::chess;
+
+  // Test-only valid calibration (firmware defaults remain valid = false).
+  const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+  chess_robot::MockActuator mock;
+  FsmConfig cfg;
+  cfg.human_initial_time_ms = 60000;  // 60 s
+  cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+
+  GameFsm fsm(cal, mock, cfg);
+  uint32_t now_ms = 1000;
+
+  std::printf("--- Sample Dry-Run Vertical-Slice Transcript ---\n");
+  CHECK(helperSetupToHumanTurn(fsm, now_ms, true));
+
+  // Human thinks for 5,000 ms, then plays e2->e4 and presses MOVE button.
+  now_ms += 5000;
+  CHECK(fsm.onMoveButtonPressed(now_ms));
+  CHECK(fsm.state() == FsmState::OBSERVE);
+  CHECK(!fsm.isHumanClockRunning());
+  const uint32_t paused_remaining = fsm.humanRemainingMs();
+  CHECK(paused_remaining == 55000);
+  // Extra MOVE press while busy must be ignored.
+  CHECK(!fsm.onMoveButtonPressed(now_ms + 100));
+  std::printf("  [BTN] MOVE pressed at t=%lums -> clock paused at %lums (extra presses ignored)\n",
+              static_cast<unsigned long>(now_ms),
+              static_cast<unsigned long>(paused_remaining));
+
+  char out_cmd[32];
+  CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+  const uint32_t human_scan_id = fsm.lastScanId();
+  CHECK(human_scan_id == 2);
+  std::printf("  [TX -> CAM] %s", out_cmd);
+
+  // Synthetic camera BOARD for 1. e2e4 (cell 12 -> 28)
+  char cells[65];
+  projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+  cells[12] = '.';  // e2 vacated
+  cells[28] = 'M';  // e4 occupied by White (M)
+  char frame[kMaxLineLen + 1];
+  CHECK(formatBoard(human_scan_id, cells, 98, frame, sizeof(frame)));
+  std::printf("  [RX <- CAM] %s", frame);
+  CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+  CHECK(fsm.state() == FsmState::VALIDATE);
+
+  // Advance clock time during robot work: human clock MUST stay paused!
+  now_ms += 1000;
+  fsm.tick(now_ms);  // VALIDATE -> commits e2e4 -> THINK
+  CHECK(fsm.state() == FsmState::THINK);
+  char fen_after_human[128];
+  CHECK(exportFen(fsm.confirmedBoard(), fen_after_human, sizeof(fen_after_human)));
+  std::printf("  [STATE] VALIDATE committed e2e4 (FEN: %s)\n", fen_after_human);
+
+  now_ms += 500;
+  fsm.tick(now_ms);  // THINK -> replies e7e5 -> PLAN
+  CHECK(fsm.state() == FsmState::PLAN);
+  char reply_uci[6];
+  formatMoveUci(fsm.pending().move, reply_uci);
+  CHECK(std::strcmp(reply_uci, "e7e5") == 0);
+  CHECK(!fsm.pending().active);
+
+  now_ms += 100;
+  fsm.tick(now_ms);  // PLAN -> writes pending.active=true -> EXECUTE
+  CHECK(fsm.state() == FsmState::EXECUTE);
+  CHECK(fsm.pending().active);
+  std::printf("  [PENDING] Active robot reply=%s (%zu waypoints planned)\n",
+              reply_uci, fsm.pending().plan.count);
+
+  now_ms += 100;
+  fsm.tick(now_ms);  // EXECUTE -> MockActuator -> PARK
+  CHECK(fsm.state() == FsmState::PARK);
+  CHECK(mock.commandCount() == fsm.pending().plan.count);
+  CHECK(!mock.magnetOn());
+  std::printf("  [MOCK] Executed %zu waypoints; head parked at (%.1f, %.1f), magnet=%s\n",
+              mock.commandCount(), mock.currentX(), mock.currentY(),
+              mock.magnetOn() ? "ON" : "OFF");
+
+  now_ms += 200;
+  fsm.tick(now_ms);  // PARK -> auto-emit SCAN,<id+1> -> VERIFY_REPLY
+  CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+  CHECK(fsm.lastScanId() == human_scan_id + 1);
+  CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+  std::printf("  [TX -> CAM] %s", out_cmd);
+
+  // Feed verified BOARD matching e7e5 (cell 52 -> 36)
+  CHECK(cells[52] == 'O' && cells[36] == '.');
+  cells[52] = '.';
+  cells[36] = 'O';
+  CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+  std::printf("  [RX <- CAM] %s", frame);
+  CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+
+  // Robot reply committed, pending cleared, human clock resumed with zero loss/bonus!
+  CHECK(fsm.state() == FsmState::HUMAN_TURN);
+  CHECK(!fsm.pending().active);
+  CHECK(fsm.isHumanClockRunning());
+  CHECK(fsm.humanRemainingMs() == paused_remaining);
+  char fen_after_robot[128];
+  CHECK(exportFen(fsm.confirmedBoard(), fen_after_robot, sizeof(fen_after_robot)));
+  std::printf("  [STATE] VERIFY_REPLY matched -> committed %s, pending cleared, clock resumed at %lums\n",
+              reply_uci, static_cast<unsigned long>(fsm.humanRemainingMs()));
+  std::printf("  [FEN] %s\n", fen_after_robot);
+  std::printf("------------------------------------------------\n");
+
+  std::printf("[PASS] Check 5: Full Dry-Run Vertical Slice\n");
+  return true;
+}
+
+// FSM fault & edge-case tests
+bool testFsmFaultsAndEdgeCases() {
+  using namespace chess_robot::fsm;
+  using namespace chess_robot::protocol;
+  using namespace chess_robot::chess;
+
+  // 1. Illegal board and '?' board transition to CORRECT without mutating confirmedBoard
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.human_initial_time_ms = 30000;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    char start_fen[128];
+    CHECK(exportFen(fsm.confirmedBoard(), start_fen, sizeof(start_fen)));
+
+    // Illegal 3-square jump e2->e5
+    now_ms += 2000;
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char bad_cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, bad_cells);
+    bad_cells[12] = '.';
+    bad_cells[36] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), bad_cells, 95, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    fsm.tick(now_ms);
+    CHECK(fsm.state() == FsmState::CORRECT);
+    CHECK(fsm.isHumanClockRunning());
+    CHECK(fsm.humanRemainingMs() == 28000);  // No bonus time!
+    char fen_now[128];
+    CHECK(exportFen(fsm.confirmedBoard(), fen_now, sizeof(fen_now)));
+    CHECK(std::strcmp(start_fen, fen_now) == 0);
+
+    // Unknown '?' cell -> CORRECT without mutating confirmedBoard
+    now_ms += 1000;
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    CHECK(fsm.humanRemainingMs() == 27000);
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, bad_cells);
+    bad_cells[12] = '?';
+    CHECK(formatBoard(fsm.lastScanId(), bad_cells, 70, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::ERR_UNKNOWN_CELL);
+    CHECK(fsm.state() == FsmState::CORRECT);
+    CHECK(fsm.isHumanClockRunning());
+    CHECK(fsm.humanRemainingMs() == 27000);
+    CHECK(exportFen(fsm.confirmedBoard(), fen_now, sizeof(fen_now)));
+    CHECK(std::strcmp(start_fen, fen_now) == 0);
+  }
+
+  // 2. Pawn promotion ambiguity pauses for explicit Q/R/B/N before committing
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.human_initial_time_ms = 30000;
+    cfg.ai.difficulty = AiDifficulty::EASY;
+    GameFsm fsm(cal, mock, cfg);
+    CHECK(fsm.loadReferenceFen("8/4P3/8/8/8/8/k6K/8 w - - 0 1"));
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    char before_fen[128];
+    CHECK(exportFen(fsm.confirmedBoard(), before_fen, sizeof(before_fen)));
+
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char promo_cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, promo_cells);
+    promo_cells[52] = '.';
+    promo_cells[60] = 'M';  // e7 -> e8 ambiguous promotion
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), promo_cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    fsm.tick(now_ms);
+    CHECK(fsm.state() == FsmState::MANUAL_ASSIST);
+    CHECK(fsm.lastFault() == FaultReason::AWAITING_PROMOTION);
+    CHECK(!fsm.isHumanClockRunning());
+    // confirmedBoard must NOT have committed yet
+    char fen_now[128];
+    CHECK(exportFen(fsm.confirmedBoard(), fen_now, sizeof(fen_now)));
+    CHECK(std::strcmp(before_fen, fen_now) == 0);
+    // Reject invalid choice, then accept 'Q'
+    CHECK(!fsm.submitPromotionChoice('X', now_ms));
+    CHECK(fsm.submitPromotionChoice('Q', now_ms));
+    CHECK(fsm.state() == FsmState::THINK);
+    CHECK(fsm.confirmedBoard().squares[thc::e8] == 'Q');
+  }
+
+  // 3. VERIFY_REPLY mismatch halts motion, transitions to MANUAL_ASSIST, preserves pending
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.human_initial_time_ms = 30000;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    // Run VALIDATE -> THINK -> PLAN -> EXECUTE -> PARK -> VERIFY_REPLY
+    for (int i = 0; i < 5; ++i) {
+      fsm.tick(now_ms);
+    }
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    CHECK(fsm.pending().active);
+
+    char fen_before_verify[128];
+    CHECK(exportFen(fsm.confirmedBoard(), fen_before_verify, sizeof(fen_before_verify)));
+
+    // Send mismatched BOARD (still shows pawn on e7 instead of e5!)
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::MANUAL_ASSIST);
+    CHECK(fsm.lastFault() == FaultReason::VERIFY_MISMATCH);
+    CHECK(fsm.pending().active);  // MUST be preserved!
+    CHECK(mock.estopCount() == 1);
+    CHECK(!mock.magnetOn());
+    CHECK(!fsm.isHumanClockRunning());
+    char fen_after_mismatch[128];
+    CHECK(exportFen(fsm.confirmedBoard(), fen_after_mismatch, sizeof(fen_after_mismatch)));
+    CHECK(std::strcmp(fen_before_verify, fen_after_mismatch) == 0);
+  }
+
+  // 4. Invalid calibration (valid == false) blocks execution before any actuator call
+  {
+    chess_robot::CalibrationConfig invalid_cal;  // Defaults to valid = false
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(invalid_cal, mock, cfg);
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    fsm.tick(now_ms);  // VALIDATE -> THINK
+    fsm.tick(now_ms);  // THINK -> PLAN
+    fsm.tick(now_ms);  // PLAN fails -> FAULT (never enters EXECUTE!)
+    CHECK(fsm.state() == FsmState::FAULT);
+    CHECK(fsm.lastFault() == FaultReason::INVALID_CALIBRATION);
+    CHECK(mock.commandCount() == 0);
+    CHECK(mock.blockedCount() == 0);  // Blocked in PLAN before any actuator call!
+    CHECK(!mock.magnetOn());
+  }
+
+  // 5. Rollover-safe human clock timeout triggers GAME_OVER
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.human_initial_time_ms = 1000;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = UINT32_MAX - 400U;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+    now_ms += 600U;  // Wraps past UINT32_MAX (600 ms elapsed)
+    fsm.tick(now_ms);
+    CHECK(fsm.state() == FsmState::HUMAN_TURN);
+    CHECK(fsm.humanRemainingMs() == 400U);
+    now_ms += 400U;
+    fsm.tick(now_ms);
+    CHECK(fsm.state() == FsmState::GAME_OVER);
+    CHECK(fsm.gameOverReason() == GameOverReason::HUMAN_TIMEOUT);
+    CHECK(fsm.humanRemainingMs() == 0U);
+    CHECK(!fsm.isHumanClockRunning());
+  }
+
+  std::printf("[PASS] FSM Edge Cases: illegal/'?'->CORRECT, promo ambiguity, VERIFY_MISMATCH preserves pending, invalid cal lockout, clock rollover timeout\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
-  std::printf("=== Chess Robot Milestone 1 Host Tests (Step 3) ===\n");
+  std::printf("=== Chess Robot Milestone 1 Host Tests (Full Phase 1 Suite) ===\n");
   const bool ok = testPinConstantsRevD() &&
                   testCheck1SafetyLockout() &&
                   testCheck2PerftAccuracy() &&
                   testCheck3ProtocolRejection() &&
                   testCheck4CalibratedAi() &&
+                  testCheck5DryRunVerticalSlice() &&
                   testWaypointPlannerPrimitives() &&
-                  testRulesWrapperProjectionAndMatcher();
+                  testRulesWrapperProjectionAndMatcher() &&
+                  testFsmFaultsAndEdgeCases();
   std::printf("Assertions: %d run, %d failed\n", g_tests_run, g_tests_failed);
   if (!ok || g_tests_failed != 0) {
     std::printf("RESULT: FAILED\n");
