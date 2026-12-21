@@ -965,6 +965,559 @@ bool testFsmFaultsAndEdgeCases() {
   return true;
 }
 
+// 1. CalibrationConfig strict validation & zero-heap exportFen parity
+bool testCalibrationStrictnessAndFenParity() {
+  using namespace chess_robot::chess;
+
+  const chess_robot::CalibrationConfig base = makeTestOnlyValidCalibration();
+  CHECK(base.isMotionPermitted());
+
+  {
+    chess_robot::CalibrationConfig c = base;
+    c.max_speed_mm_s_x = 0.0;
+    CHECK(!c.isMotionPermitted());
+  }
+  {
+    chess_robot::CalibrationConfig c = base;
+    c.accel_mm_s2_y = 0.0;
+    CHECK(!c.isMotionPermitted());
+  }
+  {
+    chess_robot::CalibrationConfig c = base;
+    c.dir_sign_x = 0;
+    CHECK(!c.isMotionPermitted());
+  }
+  {
+    chess_robot::CalibrationConfig c = base;
+    c.servo_travel_us = 100;  // < kMinServoUs (500)
+    CHECK(!c.isMotionPermitted());
+  }
+  {
+    chess_robot::CalibrationConfig c = base;
+    c.servo_pickup_us = 4000;  // > kMaxServoUs (2500)
+    CHECK(!c.isMotionPermitted());
+  }
+  {
+    chess_robot::CalibrationConfig c = base;
+    c.steps_per_mm_x = NAN;
+    CHECK(!c.isMotionPermitted());
+  }
+
+  // exportFen byte-for-byte parity with thc::ChessPosition::ForsythPublish()
+  char fen_buf[128];
+  const char* test_fens[] = {
+      "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+      "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1",
+      "r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w Kq - 4 12",
+      "7k/8/8/8/8/8/5Q2/6K1 w - - 99 50",
+  };
+  for (size_t i = 0; i < sizeof(test_fens) / sizeof(test_fens[0]); ++i) {
+    thc::ChessRules board;
+    CHECK(board.Forsyth(test_fens[i]));
+    thc::ChessPosition copy_pos = board;
+    const std::string ref = copy_pos.ForsythPublish();
+    CHECK(exportFen(board, fen_buf, sizeof(fen_buf)));
+    CHECK(std::strcmp(fen_buf, ref.c_str()) == 0);
+  }
+
+  // Undersized buffer rejection
+  thc::ChessRules start;
+  char tiny[16];
+  CHECK(!exportFen(start, tiny, sizeof(tiny)));
+  CHECK(tiny[0] == '\0');
+  CHECK(!exportFen(start, nullptr, 128));
+  CHECK(!exportFen(start, fen_buf, 0));
+
+  std::printf("[PASS] Calibration strictness & zero-heap exportFen parity\n");
+  return true;
+}
+
+// 2. Draw detection fixes (lone-king 50-move draw + threefold repetition)
+bool testDrawDetectionFixes() {
+  using namespace chess_robot::fsm;
+  using namespace chess_robot::protocol;
+  using namespace chess_robot::chess;
+
+  // 2a. Lone-king 50-move draw (K+Q vs K must NOT be masked by DRAWTYPE_INSUFFICIENT)
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.ai.difficulty = AiDifficulty::EASY;
+    GameFsm fsm(cal, mock, cfg);
+    CHECK(fsm.loadReferenceFen("7k/8/8/8/8/8/5Q2/6K1 w - - 99 50"));
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    // White plays Qf2->g2 (halfmove clock 99 -> 100, Black still has h7).
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    CHECK(cells[13] == 'M' && cells[14] == '.');  // f2, g2
+    cells[13] = '.';
+    cells[14] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    fsm.tick(now_ms);  // VALIDATE -> commits Qg2 -> halfmove_clock=100 -> GAME_OVER
+    CHECK(fsm.state() == FsmState::GAME_OVER);
+    CHECK(fsm.gameOverReason() == GameOverReason::DRAW_50_MOVE);
+    CHECK(!fsm.isHumanClockRunning());
+    CHECK(std::strcmp(fsm.lastMoveUci(), "f2g2") == 0);
+  }
+
+  // 2b. Forced threefold repetition through full GameFsm human+robot cycles.
+  // Position: Black king on a8, Black pawn on a7 blocked by White Ba6, White Rc1
+  // covers c-file. Black's ONLY legal move on every turn is a8 <-> b8!
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.ai.difficulty = AiDifficulty::EASY;
+    GameFsm fsm(cal, mock, cfg);
+    CHECK(fsm.loadReferenceFen("k7/p7/B7/8/8/8/4K3/2R5 w - - 0 1"));
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    // Cycle 1: Ke2-d2 Ka8-b8, Kd2-e2 Kb8-a8 (count = 2)
+    // Cycle 2: Ke2-d2 Ka8-b8, Kd2-e2 Kb8-a8 (count = 3 -> DRAW_REPETITION)
+    const int human_from[4] = {12, 11, 12, 11};  // e2, d2, e2, d2
+    const int human_to[4]   = {11, 12, 11, 12};  // d2, e2, d2, e2
+    const int black_from[4] = {56, 57, 56, 57};  // a8, b8, a8, b8
+    const int black_to[4]   = {57, 56, 57, 56};  // b8, a8, b8, a8
+
+    for (int i = 0; i < 4; ++i) {
+      now_ms += 100;
+      CHECK(fsm.onMoveButtonPressed(now_ms));
+      char cells[65];
+      projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+      CHECK(cells[human_from[i]] == 'M' && cells[human_to[i]] == '.');
+      cells[human_from[i]] = '.';
+      cells[human_to[i]] = 'M';
+      char frame[kMaxLineLen + 1];
+      CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+      CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+      for (int t = 0; t < 5; ++t) {
+        fsm.tick(now_ms);
+      }
+      CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+
+      CHECK(cells[black_from[i]] == 'O' && cells[black_to[i]] == '.');
+      cells[black_from[i]] = '.';
+      cells[black_to[i]] = 'O';
+      CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+      CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+
+      if (i < 3) {
+        CHECK(fsm.state() == FsmState::HUMAN_TURN);
+      } else {
+        CHECK(fsm.state() == FsmState::GAME_OVER);
+        CHECK(fsm.gameOverReason() == GameOverReason::DRAW_REPETITION);
+        CHECK(!fsm.isHumanClockRunning());
+      }
+    }
+  }
+
+  std::printf("[PASS] Draw detection fixes (lone-king 50-move, threefold repetition)\n");
+  return true;
+}
+
+// 3. Camera resilience, confidence gate, handshake/reboot, operator recovery, FEN legality
+bool testCameraResilienceAndRecovery() {
+  using namespace chess_robot::fsm;
+  using namespace chess_robot::protocol;
+  using namespace chess_robot::chess;
+
+  // 3a. Scan timeout + retry + exhaustion in OBSERVE and VERIFY_REPLY
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.human_initial_time_ms = 30000;
+    cfg.scan_timeout_ms = 1000;
+    cfg.max_scan_retries = 1;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 1000;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    char out_cmd[32];
+    CHECK(fsm.onMoveButtonPressed(now_ms));  // SCAN,2
+    const uint32_t id1 = fsm.lastScanId();
+    CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+
+    // Timeout #1 -> retry emits SCAN,3 while staying in OBSERVE
+    now_ms += 1000;
+    fsm.tick(now_ms);
+    CHECK(fsm.state() == FsmState::OBSERVE);
+    CHECK(fsm.lastScanId() == id1 + 1);
+    CHECK(fsm.scanRetriesUsed() == 1);
+    CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+
+    // Timeout #2 -> retries exhausted -> CORRECT + CAMERA_TIMEOUT + clock resumed
+    now_ms += 1000;
+    fsm.tick(now_ms);
+    CHECK(fsm.state() == FsmState::CORRECT);
+    CHECK(fsm.lastFault() == FaultReason::CAMERA_TIMEOUT);
+    CHECK(fsm.isHumanClockRunning());
+
+    // Now drive e2e4 into VERIFY_REPLY and exhaust timeout there
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    for (int t = 0; t < 5; ++t) {
+      fsm.tick(now_ms);
+    }
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    CHECK(fsm.pending().active);
+
+    now_ms += 1000;
+    fsm.tick(now_ms);  // Retry 1
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    now_ms += 1000;
+    fsm.tick(now_ms);  // Exhausted
+    CHECK(fsm.state() == FsmState::MANUAL_ASSIST);
+    CHECK(fsm.lastFault() == FaultReason::CAMERA_TIMEOUT);
+    CHECK(fsm.pending().active);
+    CHECK(mock.estopCount() == 1);
+
+    // Operator recovery: retryVerifyReply -> re-enters VERIFY_REPLY and commits on match
+    CHECK(fsm.retryVerifyReply(now_ms));
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    cells[52] = '.';
+    cells[36] = 'O';
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::HUMAN_TURN);
+    CHECK(!fsm.pending().active);
+    CHECK(std::strcmp(fsm.lastMoveUci(), "e7e5") == 0);
+  }
+
+  // 3b. Handshake (HELLO/READY) + unexpected camera reboot during OBSERVE
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.max_scan_retries = 2;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    // HELLO,1 -> enqueues READY,1\n
+    char out_cmd[32];
+    CHECK(fsm.requestCameraHandshake());
+    CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+    CHECK(std::strcmp(out_cmd, "HELLO,1\n") == 0);
+    CHECK(fsm.onCameraLine("HELLO,1", 7, now_ms) == ParseStatus::OK);
+    CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+    CHECK(std::strcmp(out_cmd, "READY,1\n") == 0);
+
+    // First READY,1 marks camera ready (reset count stays 0)
+    CHECK(fsm.onCameraLine("READY,1", 7, now_ms) == ParseStatus::OK);
+    CHECK(fsm.isCameraReady());
+    CHECK(fsm.cameraResetCount() == 0);
+
+    // Enter OBSERVE, receive unexpected READY,1 (brownout reboot)
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    const uint32_t prev_id = fsm.lastScanId();
+    CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+    CHECK(fsm.onCameraLine("READY,1", 7, now_ms) == ParseStatus::OK);
+    CHECK(fsm.cameraResetCount() == 1);
+    CHECK(fsm.state() == FsmState::OBSERVE);
+    CHECK(fsm.lastScanId() == prev_id + 1);
+    CHECK(fsm.popOutgoingCommand(out_cmd, sizeof(out_cmd)));
+    char expected_scan[32];
+    CHECK(formatScan(fsm.lastScanId(), expected_scan, sizeof(expected_scan)));
+    CHECK(std::strcmp(out_cmd, expected_scan) == 0);
+  }
+
+  // 3c. Low confidence rejection in OBSERVE and VERIFY_REPLY + reconcilePending(true/false)
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.min_confidence = 75;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    char start_fen[128];
+    CHECK(exportFen(fsm.confirmedBoard(), start_fen, sizeof(start_fen)));
+
+    // Low confidence in OBSERVE -> CORRECT, confirmedBoard unchanged
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 50, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::CORRECT);
+    CHECK(fsm.lastFault() == FaultReason::LOW_CONFIDENCE);
+    char fen_now[128];
+    CHECK(exportFen(fsm.confirmedBoard(), fen_now, sizeof(fen_now)));
+    CHECK(std::strcmp(start_fen, fen_now) == 0);
+
+    // Valid e2e4 -> VERIFY_REPLY -> low confidence -> MANUAL_ASSIST (pending preserved)
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    for (int t = 0; t < 5; ++t) {
+      fsm.tick(now_ms);
+    }
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    CHECK(fsm.pending().active);
+
+    char low_verify[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 40, low_verify, sizeof(low_verify)));
+    CHECK(fsm.onCameraLine(low_verify, std::strlen(low_verify) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::MANUAL_ASSIST);
+    CHECK(fsm.lastFault() == FaultReason::LOW_CONFIDENCE);
+    CHECK(fsm.pending().active);
+    CHECK(mock.estopCount() == 1);
+
+    // reconcilePending(true) commits pending move
+    CHECK(fsm.reconcilePending(true, now_ms));
+    CHECK(fsm.state() == FsmState::HUMAN_TURN);
+    CHECK(!fsm.pending().active);
+    CHECK(std::strcmp(fsm.lastMoveUci(), "e7e5") == 0);
+  }
+
+  // 3d. reconcilePending(false) -> NEED_REFERENCE -> confirmReference enters THINK (Black to move)
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    for (int t = 0; t < 5; ++t) {
+      fsm.tick(now_ms);
+    }
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::MANUAL_ASSIST);
+    CHECK(fsm.pending().active);
+
+    // Cannot clearFaultToNeedReference from MANUAL_ASSIST / while pending active
+    CHECK(!fsm.clearFaultToNeedReference());
+
+    CHECK(fsm.reconcilePending(false, now_ms));
+    CHECK(fsm.state() == FsmState::NEED_REFERENCE);
+    CHECK(!fsm.pending().active);
+    CHECK(fsm.confirmReference(now_ms));
+    CHECK(fsm.state() == FsmState::VERIFY_SETUP);
+    // Board still reflects after 1. e2e4 (Black to move -> enters THINK)
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::THINK);
+  }
+
+  // 3e. clearFaultToNeedReference() + loadReferenceFen() legality guard
+  {
+    chess_robot::CalibrationConfig invalid_cal;
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(invalid_cal, mock, cfg);
+
+    // Reject illegal FEN (no kings) without touching confirmedBoard
+    char start_fen[128];
+    CHECK(exportFen(fsm.confirmedBoard(), start_fen, sizeof(start_fen)));
+    CHECK(!fsm.loadReferenceFen("8/8/8/8/8/8/8/8 w - - 0 1"));
+    char fen_after[128];
+    CHECK(exportFen(fsm.confirmedBoard(), fen_after, sizeof(fen_after)));
+    CHECK(std::strcmp(start_fen, fen_after) == 0);
+    CHECK(fsm.loadReferenceFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"));
+
+    // Drive invalid_cal into FAULT (PLAN fails before EXECUTE -> pending_.active == false)
+    uint32_t now_ms = 100;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    fsm.tick(now_ms);  // VALIDATE -> THINK
+    fsm.tick(now_ms);  // THINK -> PLAN
+    fsm.tick(now_ms);  // PLAN -> FAULT
+    CHECK(fsm.state() == FsmState::FAULT);
+    CHECK(!fsm.pending().active);
+    CHECK(fsm.clearFaultToNeedReference());
+    CHECK(fsm.state() == FsmState::NEED_REFERENCE);
+  }
+
+  std::printf("[PASS] Camera resilience, confidence gate, handshake/reboot, operator recovery, FEN legality\n");
+  return true;
+}
+
+// 4. UX fields (lastMoveUci, basketCount, robot promotion) & non-blocking MockActuator
+bool testUxFieldsAndNonBlockingActuator() {
+  using namespace chess_robot::fsm;
+  using namespace chess_robot::protocol;
+  using namespace chess_robot::chess;
+
+  // 4a. Robot capture increments basketCount and triggers near-full warning
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.basket_warn_threshold = 1;
+    cfg.ai.difficulty = AiDifficulty::EASY;
+    GameFsm fsm(cal, mock, cfg);
+    // Forced unique legal capture for Black: e3xd2 (Black king stalemated by Qg6).
+    CHECK(fsm.loadReferenceFen("7k/8/6Q1/8/8/4p3/3PP3/7K b - - 0 1"));
+    uint32_t now_ms = 100;
+    fsm.tick(now_ms);  // BOOT_SAFE -> NEED_REFERENCE
+    CHECK(fsm.confirmReference(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::THINK);
+
+    for (int t = 0; t < 4; ++t) {
+      fsm.tick(now_ms);
+    }
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    // e3 (cell 20) -> d2 (cell 11)
+    CHECK(cells[20] == 'O' && cells[11] == 'M');
+    cells[20] = '.';
+    cells[11] = 'O';
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::HUMAN_TURN);
+    CHECK(std::strcmp(fsm.lastMoveUci(), "e3d2") == 0);
+    CHECK(fsm.basketCount() == 1);
+    CHECK(fsm.isBasketNearFull());
+    fsm.clearBasketCount();
+    CHECK(fsm.basketCount() == 0);
+    CHECK(!fsm.isBasketNearFull());
+  }
+
+  // 4b. Robot promotion pauses in MANUAL_ASSIST when pause_on_robot_promotion = true
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    FsmConfig cfg;
+    cfg.pause_on_robot_promotion = true;
+    cfg.ai.difficulty = AiDifficulty::EASY;
+    GameFsm fsm(cal, mock, cfg);
+    // Forced unique pawn promotion for Black: e2e1q (Black king stalemated by Qg6).
+    CHECK(fsm.loadReferenceFen("7k/8/6Q1/8/8/8/4p3/7K b - - 0 1"));
+    uint32_t now_ms = 100;
+    fsm.tick(now_ms);  // BOOT_SAFE -> NEED_REFERENCE
+    CHECK(fsm.confirmReference(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::THINK);
+
+    for (int t = 0; t < 4; ++t) {
+      fsm.tick(now_ms);
+    }
+    CHECK(fsm.state() == FsmState::VERIFY_REPLY);
+    // e2 (cell 12) -> e1 (cell 4)
+    CHECK(cells[12] == 'O' && cells[4] == '.');
+    cells[12] = '.';
+    cells[4] = 'O';
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    CHECK(fsm.state() == FsmState::MANUAL_ASSIST);
+    CHECK(fsm.lastFault() == FaultReason::AWAITING_ROBOT_PROMOTION_SWAP);
+    CHECK(fsm.isWaitingRobotPromotionSwap());
+    CHECK(std::strcmp(fsm.lastMoveUci(), "e2e1q") == 0);
+    CHECK(!fsm.isHumanClockRunning());
+    CHECK(fsm.confirmRobotPromotionSwap(now_ms));
+    CHECK(!fsm.isWaitingRobotPromotionSwap());
+    CHECK(fsm.state() == FsmState::HUMAN_TURN);
+    CHECK(fsm.isHumanClockRunning());
+  }
+
+  // 4c. Non-blocking MockActuator step-by-step + mid-move emergencyStop() + ERR_MAGNET_TIMEOUT
+  {
+    const chess_robot::CalibrationConfig cal = makeTestOnlyValidCalibration();
+    chess_robot::MockActuator mock;
+    mock.setStepByStep(true);
+    FsmConfig cfg;
+    cfg.ai.difficulty = AiDifficulty::DETERMINISTIC_TEST;
+    GameFsm fsm(cal, mock, cfg);
+    uint32_t now_ms = 1000;
+    CHECK(helperSetupToHumanTurn(fsm, now_ms, false));
+
+    CHECK(fsm.onMoveButtonPressed(now_ms));
+    char cells[65];
+    projectBoard(fsm.confirmedBoard(), ColorMapping::WHITE_MAGENTA_BLACK_ORANGE, cells);
+    cells[12] = '.';
+    cells[28] = 'M';
+    char frame[kMaxLineLen + 1];
+    CHECK(formatBoard(fsm.lastScanId(), cells, 99, frame, sizeof(frame)));
+    CHECK(fsm.onCameraLine(frame, std::strlen(frame) - 1, now_ms) == ParseStatus::OK);
+    fsm.tick(now_ms);  // VALIDATE -> THINK
+    fsm.tick(now_ms);  // THINK -> PLAN
+    fsm.tick(now_ms);  // PLAN -> EXECUTE
+    CHECK(fsm.state() == FsmState::EXECUTE);
+    fsm.tick(now_ms);  // Step 1
+    fsm.tick(now_ms);  // Step 2
+    CHECK(fsm.state() == FsmState::EXECUTE);
+    CHECK(mock.isBusy());
+    CHECK(mock.commandCount() == 2);
+
+    // Mid-move emergency stop preserves pending and halts actuator
+    fsm.emergencyStop("FAULT: operator stop");
+    CHECK(fsm.state() == FsmState::FAULT);
+    CHECK(!mock.isBusy());
+    CHECK(!mock.magnetOn());
+    CHECK(fsm.pending().active);
+    CHECK(!fsm.clearFaultToNeedReference());  // Refused while pending is active
+
+    // Direct magnet timeout check (max_magnet_on_ms = 5000)
+    mock.clearLog();
+    chess_robot::WaypointPlan plan;
+    chess_robot::Waypoint wp_on;
+    wp_on.op = chess_robot::WaypointOp::MAGNET_ON;
+    chess_robot::Waypoint wp_wait;
+    wp_wait.op = chess_robot::WaypointOp::WAIT_SETTLE;
+    wp_wait.duration_ms = 100;
+    CHECK(plan.push(wp_on) && plan.push(wp_wait));
+
+    CHECK(mock.startPlan(cal, plan, 1000) == chess_robot::ActuatorStatus::OK);
+    CHECK(mock.update(cal, 1000) == chess_robot::ActuatorStatus::OK);  // MAGNET_ON at t=1000
+    CHECK(mock.magnetOn());
+    CHECK(mock.update(cal, 1000 + cal.max_magnet_on_ms) ==
+          chess_robot::ActuatorStatus::ERR_MAGNET_TIMEOUT);
+    CHECK(!mock.magnetOn());
+    CHECK(!mock.isBusy());
+  }
+
+  std::printf("[PASS] UX fields (lastMoveUci, basketCount, robot promo) & non-blocking MockActuator\n");
+  return true;
+}
+
 }  // namespace
 
 int main() {
@@ -977,7 +1530,11 @@ int main() {
                   testCheck5DryRunVerticalSlice() &&
                   testWaypointPlannerPrimitives() &&
                   testRulesWrapperProjectionAndMatcher() &&
-                  testFsmFaultsAndEdgeCases();
+                  testFsmFaultsAndEdgeCases() &&
+                  testCalibrationStrictnessAndFenParity() &&
+                  testDrawDetectionFixes() &&
+                  testCameraResilienceAndRecovery() &&
+                  testUxFieldsAndNonBlockingActuator();
   std::printf("Assertions: %d run, %d failed\n", g_tests_run, g_tests_failed);
   if (!ok || g_tests_failed != 0) {
     std::printf("RESULT: FAILED\n");

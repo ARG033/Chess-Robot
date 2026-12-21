@@ -70,6 +70,17 @@ void GameFsm::reset() {
   pending_ = PendingTransaction{};
   ambiguous_promo_ = chess::MatchResult{};
   waiting_promotion_choice_ = false;
+  waiting_robot_promo_swap_ = false;
+  execute_started_ = false;
+
+  camera_ready_ = false;
+  camera_reset_count_ = 0;
+  scan_sent_ms_ = 0;
+  scan_retries_used_ = 0;
+  scan_timer_active_ = false;
+
+  basket_count_ = 0;
+  last_move_uci_[0] = '\0';
 
   human_remaining_ms_ = cfg_.human_initial_time_ms;
   clock_last_ms_ = 0;
@@ -79,8 +90,9 @@ void GameFsm::reset() {
 
   next_scan_id_ = 0;
   active_scan_id_ = 0;
-  has_outgoing_cmd_ = false;
-  outgoing_cmd_[0] = '\0';
+  outgoing_head_ = 0;
+  outgoing_count_ = 0;
+  outgoing_queue_[0][0] = '\0';
 
   setPrompt("BOOT_SAFE: actuation locked");
 }
@@ -92,7 +104,20 @@ bool GameFsm::loadReferenceFen(const char* fen) {
   if (state_ != FsmState::BOOT_SAFE && state_ != FsmState::NEED_REFERENCE) {
     return false;
   }
-  return confirmed_board_.Forsyth(fen);
+  thc::ChessRules candidate;
+  if (!candidate.Forsyth(fen)) {
+    return false;
+  }
+  thc::ILLEGAL_REASON reason = thc::IR_NULL;
+  if (!candidate.IsLegal(reason)) {
+    return false;
+  }
+  confirmed_board_ = candidate;
+  latest_scan_ = LatestScan{};
+  pending_ = PendingTransaction{};
+  last_move_uci_[0] = '\0';
+  basket_count_ = 0;
+  return true;
 }
 
 void GameFsm::setPrompt(const char* text) {
@@ -135,31 +160,99 @@ void GameFsm::resumeClock(uint32_t now_ms) {
   clock_running_ = true;
 }
 
-void GameFsm::queueScan() {
+bool GameFsm::enqueueOutgoingCommand(const char* cmd) {
+  if (cmd == nullptr || outgoing_count_ >= kOutgoingQueueCap) {
+    return false;
+  }
+  const size_t len = strlen(cmd);
+  if (len >= sizeof(outgoing_queue_[0])) {
+    return false;
+  }
+  const size_t tail = (outgoing_head_ + outgoing_count_) % kOutgoingQueueCap;
+  memcpy(outgoing_queue_[tail], cmd, len + 1);
+  ++outgoing_count_;
+  return true;
+}
+
+void GameFsm::queueScan(uint32_t now_ms, bool is_retry) {
   ++next_scan_id_;
   active_scan_id_ = next_scan_id_;
-  has_outgoing_cmd_ = protocol::formatScan(active_scan_id_, outgoing_cmd_, sizeof(outgoing_cmd_));
+  char buf[sizeof(outgoing_queue_[0])];
+  if (protocol::formatScan(active_scan_id_, buf, sizeof(buf))) {
+    enqueueOutgoingCommand(buf);
+  }
+  scan_sent_ms_ = now_ms;
+  scan_timer_active_ = true;
+  if (!is_retry) {
+    scan_retries_used_ = 0;
+  }
+}
+
+bool GameFsm::requestCameraHandshake() {
+  char buf[sizeof(outgoing_queue_[0])];
+  if (!protocol::formatHello(buf, sizeof(buf))) {
+    return false;
+  }
+  return enqueueOutgoingCommand(buf);
+}
+
+void GameFsm::handleCameraFailureInScanState(FaultReason fault,
+                                             const char* msg,
+                                             uint32_t now_ms) {
+  scan_timer_active_ = false;
+  last_fault_ = fault;
+  if (state_ == FsmState::VERIFY_SETUP) {
+    state_ = FsmState::NEED_REFERENCE;
+    snprintf(prompt_, sizeof(prompt_), "NEED_REFERENCE: %s", msg);
+  } else if (state_ == FsmState::OBSERVE) {
+    state_ = FsmState::CORRECT;
+    resumeClock(now_ms);
+    if (state_ != FsmState::GAME_OVER) {
+      snprintf(prompt_, sizeof(prompt_), "CORRECT: %s, press MOVE", msg);
+    }
+  } else if (state_ == FsmState::VERIFY_REPLY) {
+    actuator_.emergencyStop();
+    state_ = FsmState::MANUAL_ASSIST;
+    snprintf(prompt_, sizeof(prompt_), "MANUAL_ASSIST: %s, pending kept", msg);
+  }
+}
+
+void GameFsm::handleScanTimeout(uint32_t now_ms) {
+  if (cfg_.scan_timeout_ms == 0 || !scan_timer_active_) {
+    return;
+  }
+  if (static_cast<uint32_t>(now_ms - scan_sent_ms_) < cfg_.scan_timeout_ms) {
+    return;
+  }
+  if (scan_retries_used_ < cfg_.max_scan_retries) {
+    ++scan_retries_used_;
+    queueScan(now_ms, true);
+    setPrompt("SCAN timeout: retrying camera");
+  } else {
+    handleCameraFailureInScanState(FaultReason::CAMERA_TIMEOUT, "camera timeout", now_ms);
+  }
 }
 
 bool GameFsm::popOutgoingCommand(char* dst, size_t cap) {
-  if (!has_outgoing_cmd_ || dst == nullptr || cap == 0) {
+  if (outgoing_count_ == 0 || dst == nullptr || cap == 0) {
     return false;
   }
-  const size_t len = strlen(outgoing_cmd_);
+  const char* front = outgoing_queue_[outgoing_head_];
+  const size_t len = strlen(front);
   if (len >= cap) {
     return false;
   }
-  memcpy(dst, outgoing_cmd_, len + 1);
-  has_outgoing_cmd_ = false;
+  memcpy(dst, front, len + 1);
+  outgoing_head_ = (outgoing_head_ + 1) % kOutgoingQueueCap;
+  --outgoing_count_;
   return true;
 }
 
 bool GameFsm::confirmReference(uint32_t now_ms) {
-  (void)now_ms;
   if (state_ != FsmState::NEED_REFERENCE) {
     return false;
   }
-  queueScan();
+  queueScan(now_ms, false);
   state_ = FsmState::VERIFY_SETUP;
   setPrompt("VERIFY_SETUP: scanning initial board");
   return true;
@@ -174,7 +267,7 @@ bool GameFsm::onMoveButtonPressed(uint32_t now_ms) {
   if (state_ == FsmState::GAME_OVER) {
     return false;
   }
-  queueScan();
+  queueScan(now_ms, false);
   state_ = FsmState::OBSERVE;
   setPrompt("OBSERVE: waiting for camera BOARD");
   return true;
@@ -191,8 +284,45 @@ protocol::ParseStatus GameFsm::onCameraLine(const char* line, size_t len, uint32
       protocol::parseLine(line, len, msg, expect_id, active_scan_id_, true);
   last_parse_status_ = st;
 
+  // Handle camera handshake / unexpected reboot across all states.
+  if (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::HELLO) {
+    char buf[sizeof(outgoing_queue_[0])];
+    if (protocol::formatReady(buf, sizeof(buf))) {
+      enqueueOutgoingCommand(buf);
+    }
+    return st;
+  }
+
+  if (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::READY) {
+    if (camera_ready_) {
+      ++camera_reset_count_;
+    }
+    camera_ready_ = true;
+    if (expect_id) {
+      if (scan_retries_used_ < cfg_.max_scan_retries) {
+        ++scan_retries_used_;
+        queueScan(now_ms, true);
+        setPrompt("Camera rebooted: retrying SCAN");
+      } else {
+        handleCameraFailureInScanState(FaultReason::CAMERA_ERROR, "camera reset loop", now_ms);
+      }
+    }
+    return st;
+  }
+
   if (state_ == FsmState::VERIFY_SETUP) {
     if (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::BOARD) {
+      scan_timer_active_ = false;
+      if (msg.confidence < cfg_.min_confidence) {
+        latest_scan_.valid = false;
+        latest_scan_.id = msg.id;
+        latest_scan_.confidence = msg.confidence;
+        latest_scan_.has_unknown = false;
+        snprintf(latest_scan_.error_reason, sizeof(latest_scan_.error_reason), "LOW_CONFIDENCE");
+        handleCameraFailureInScanState(FaultReason::LOW_CONFIDENCE, "low confidence", now_ms);
+        return st;
+      }
+
       latest_scan_.valid = true;
       latest_scan_.id = msg.id;
       memcpy(latest_scan_.cells, msg.cells, chess::kBoardCells + 1);
@@ -203,15 +333,23 @@ protocol::ParseStatus GameFsm::onCameraLine(const char* line, size_t len, uint32
       char expected[chess::kBoardCells + 1];
       chess::projectBoard(confirmed_board_, cfg_.color_mapping, expected);
       if (memcmp(expected, msg.cells, chess::kBoardCells) == 0) {
-        state_ = FsmState::HUMAN_TURN;
-        resumeClock(now_ms);
-        setPrompt("HUMAN_TURN: your move");
+        last_fault_ = FaultReason::NONE;
+        if (confirmed_board_.WhiteToPlay() == cfg_.human_is_white) {
+          state_ = FsmState::HUMAN_TURN;
+          resumeClock(now_ms);
+          setPrompt("HUMAN_TURN: your move");
+        } else {
+          state_ = FsmState::THINK;
+          setPrompt("THINK: robot to move");
+        }
       } else {
         setPrompt("CORRECT: setup mismatch, align pieces");
         state_ = FsmState::NEED_REFERENCE;
       }
     } else if (st == protocol::ParseStatus::ERR_UNKNOWN_CELL ||
                (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::ERR)) {
+      scan_timer_active_ = false;
+      last_fault_ = FaultReason::CAMERA_ERROR;
       setPrompt("NEED_REFERENCE: camera error, retry setup");
       state_ = FsmState::NEED_REFERENCE;
     }
@@ -220,6 +358,17 @@ protocol::ParseStatus GameFsm::onCameraLine(const char* line, size_t len, uint32
 
   if (state_ == FsmState::OBSERVE) {
     if (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::BOARD) {
+      scan_timer_active_ = false;
+      if (msg.confidence < cfg_.min_confidence) {
+        latest_scan_.valid = false;
+        latest_scan_.id = msg.id;
+        latest_scan_.confidence = msg.confidence;
+        latest_scan_.has_unknown = false;
+        snprintf(latest_scan_.error_reason, sizeof(latest_scan_.error_reason), "LOW_CONFIDENCE");
+        handleCameraFailureInScanState(FaultReason::LOW_CONFIDENCE, "low confidence", now_ms);
+        return st;
+      }
+
       latest_scan_.valid = true;
       latest_scan_.id = msg.id;
       memcpy(latest_scan_.cells, msg.cells, chess::kBoardCells + 1);
@@ -229,6 +378,8 @@ protocol::ParseStatus GameFsm::onCameraLine(const char* line, size_t len, uint32
       state_ = FsmState::VALIDATE;
       setPrompt("VALIDATE: checking legal moves");
     } else if (st == protocol::ParseStatus::ERR_UNKNOWN_CELL) {
+      scan_timer_active_ = false;
+      last_fault_ = FaultReason::CAMERA_ERROR;
       latest_scan_.valid = false;
       latest_scan_.id = msg.id;
       latest_scan_.has_unknown = true;
@@ -237,6 +388,8 @@ protocol::ParseStatus GameFsm::onCameraLine(const char* line, size_t len, uint32
       resumeClock(now_ms);
       setPrompt("CORRECT: unclear cell (?), clear and press MOVE");
     } else if (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::ERR) {
+      scan_timer_active_ = false;
+      last_fault_ = FaultReason::CAMERA_ERROR;
       latest_scan_.valid = false;
       latest_scan_.id = msg.id;
       snprintf(latest_scan_.error_reason, sizeof(latest_scan_.error_reason), "%s", msg.reason);
@@ -250,9 +403,20 @@ protocol::ParseStatus GameFsm::onCameraLine(const char* line, size_t len, uint32
 
   if (state_ == FsmState::VERIFY_REPLY) {
     if (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::BOARD) {
+      scan_timer_active_ = false;
+      if (msg.confidence < cfg_.min_confidence) {
+        latest_scan_.valid = false;
+        latest_scan_.id = msg.id;
+        latest_scan_.confidence = msg.confidence;
+        latest_scan_.has_unknown = false;
+        snprintf(latest_scan_.error_reason, sizeof(latest_scan_.error_reason), "LOW_CONFIDENCE");
+        handleCameraFailureInScanState(FaultReason::LOW_CONFIDENCE, "low confidence", now_ms);
+        return st;
+      }
       handleVerifyReply(msg, now_ms);
     } else if (st == protocol::ParseStatus::ERR_UNKNOWN_CELL ||
                (st == protocol::ParseStatus::OK && msg.type == protocol::MsgType::ERR)) {
+      scan_timer_active_ = false;
       // Preserve pending transaction — robot may already have moved a piece.
       actuator_.emergencyStop();
       last_fault_ = FaultReason::CAMERA_ERROR;
@@ -277,12 +441,88 @@ bool GameFsm::submitPromotionChoice(char promo_piece, uint32_t now_ms) {
   waiting_promotion_choice_ = false;
   last_fault_ = FaultReason::NONE;
   confirmed_board_.PlayMove(chosen);
+  chess::formatMoveUci(chosen, last_move_uci_);
   checkGameOverAfterCommit();
   if (state_ != FsmState::GAME_OVER) {
     state_ = FsmState::THINK;
     setPrompt("THINK: human promotion committed");
   }
   return true;
+}
+
+bool GameFsm::retryVerifyReply(uint32_t now_ms) {
+  if (state_ != FsmState::MANUAL_ASSIST || !pending_.active ||
+      waiting_promotion_choice_ || waiting_robot_promo_swap_) {
+    return false;
+  }
+  last_fault_ = FaultReason::NONE;
+  queueScan(now_ms, false);
+  state_ = FsmState::VERIFY_REPLY;
+  setPrompt("VERIFY_REPLY: retrying robot move check");
+  return true;
+}
+
+bool GameFsm::reconcilePending(bool commit_pending, uint32_t now_ms) {
+  if ((state_ != FsmState::MANUAL_ASSIST && state_ != FsmState::FAULT) ||
+      !pending_.active || waiting_promotion_choice_ || waiting_robot_promo_swap_) {
+    return false;
+  }
+  execute_started_ = false;
+  scan_timer_active_ = false;
+  if (commit_pending) {
+    commitPendingMove(now_ms);
+    return true;
+  }
+  pending_ = PendingTransaction{};
+  last_fault_ = FaultReason::NONE;
+  state_ = FsmState::NEED_REFERENCE;
+  setPrompt("NEED_REFERENCE: pending cleared, verify board");
+  return true;
+}
+
+bool GameFsm::clearFaultToNeedReference() {
+  if (state_ != FsmState::FAULT || pending_.active) {
+    return false;
+  }
+  execute_started_ = false;
+  scan_timer_active_ = false;
+  last_fault_ = FaultReason::NONE;
+  state_ = FsmState::NEED_REFERENCE;
+  setPrompt("NEED_REFERENCE: fault cleared, verify setup");
+  return true;
+}
+
+bool GameFsm::confirmRobotPromotionSwap(uint32_t now_ms) {
+  if (state_ != FsmState::MANUAL_ASSIST || !waiting_robot_promo_swap_) {
+    return false;
+  }
+  waiting_robot_promo_swap_ = false;
+  last_fault_ = FaultReason::NONE;
+  state_ = FsmState::HUMAN_TURN;
+  resumeClock(now_ms);
+  if (state_ != FsmState::GAME_OVER) {
+    setPrompt(isBasketNearFull() ? "HUMAN_TURN: basket nearly full, clear chute"
+                                 : "HUMAN_TURN: your move");
+  }
+  return true;
+}
+
+void GameFsm::emergencyStop(const char* reason) {
+  actuator_.emergencyStop();
+  execute_started_ = false;
+  scan_timer_active_ = false;
+  clock_running_ = false;
+  last_fault_ = FaultReason::ACTUATOR_FAILED;
+  state_ = FsmState::FAULT;
+  if (reason != nullptr && reason[0] != '\0') {
+    setPrompt(reason);
+  } else {
+    setPrompt("FAULT: emergency stop, pending preserved");
+  }
+}
+
+void GameFsm::clearBasketCount() {
+  basket_count_ = 0;
 }
 
 void GameFsm::checkGameOverAfterCommit() {
@@ -303,19 +543,33 @@ void GameFsm::checkGameOverAfterCommit() {
       return;
     }
   }
+
+  // Evaluate automatic draws independently so claimable lone-king insufficient
+  // material in thc::IsDraw() never masks 50-move or threefold repetition draws.
   thc::DRAWTYPE draw = thc::NOT_DRAW;
-  if (confirmed_board_.IsDraw(true, draw)) {
-    if (draw == thc::DRAWTYPE_INSUFFICIENT_AUTO) {
-      clock_running_ = false;
-      game_over_reason_ = GameOverReason::DRAW_INSUFFICIENT_MATERIAL;
-      state_ = FsmState::GAME_OVER;
-      setPrompt("GAME_OVER: insufficient material");
-    } else if (draw == thc::DRAWTYPE_50MOVE) {
-      clock_running_ = false;
-      game_over_reason_ = GameOverReason::DRAW_50_MOVE;
-      state_ = FsmState::GAME_OVER;
-      setPrompt("GAME_OVER: 50-move draw");
-    }
+  if (confirmed_board_.IsInsufficientDraw(true, draw) &&
+      draw == thc::DRAWTYPE_INSUFFICIENT_AUTO) {
+    clock_running_ = false;
+    game_over_reason_ = GameOverReason::DRAW_INSUFFICIENT_MATERIAL;
+    state_ = FsmState::GAME_OVER;
+    setPrompt("GAME_OVER: insufficient material");
+    return;
+  }
+
+  if (confirmed_board_.half_move_clock >= 100) {
+    clock_running_ = false;
+    game_over_reason_ = GameOverReason::DRAW_50_MOVE;
+    state_ = FsmState::GAME_OVER;
+    setPrompt("GAME_OVER: 50-move draw");
+    return;
+  }
+
+  if (confirmed_board_.GetRepetitionCount() >= 3) {
+    clock_running_ = false;
+    game_over_reason_ = GameOverReason::DRAW_REPETITION;
+    state_ = FsmState::GAME_OVER;
+    setPrompt("GAME_OVER: threefold repetition");
+    return;
   }
 }
 
@@ -325,6 +579,7 @@ void GameFsm::handleValidate(uint32_t now_ms) {
 
   if (mr.status == chess::MatchStatus::UNIQUE_MATCH) {
     confirmed_board_.PlayMove(mr.move);
+    chess::formatMoveUci(mr.move, last_move_uci_);
     checkGameOverAfterCommit();
     if (state_ != FsmState::GAME_OVER) {
       state_ = FsmState::THINK;
@@ -392,18 +647,41 @@ void GameFsm::handlePlan() {
   setPrompt("EXECUTE: running planned move");
 }
 
-void GameFsm::handleExecute() {
-  const ActuatorStatus st = actuator_.executePlan(cal_, pending_.plan);
+void GameFsm::handleExecute(uint32_t now_ms) {
+  if (!execute_started_) {
+    const ActuatorStatus start_st = actuator_.startPlan(cal_, pending_.plan, now_ms);
+    if (start_st != ActuatorStatus::OK) {
+      // Preserve pending_ because hardware state may be uncertain after failure.
+      actuator_.emergencyStop();
+      last_fault_ = (start_st == ActuatorStatus::ERR_LOCKED_OUT)
+                        ? FaultReason::INVALID_CALIBRATION
+                        : FaultReason::ACTUATOR_FAILED;
+      state_ = FsmState::FAULT;
+      setPrompt("FAULT: actuator error, pending preserved");
+      return;
+    }
+    execute_started_ = true;
+  }
+
+  const ActuatorStatus st = actuator_.update(cal_, now_ms);
   if (st != ActuatorStatus::OK) {
-    // Preserve pending_ because hardware state may be uncertain after failure.
+    execute_started_ = false;
     actuator_.emergencyStop();
     last_fault_ = (st == ActuatorStatus::ERR_LOCKED_OUT)
                       ? FaultReason::INVALID_CALIBRATION
                       : FaultReason::ACTUATOR_FAILED;
     state_ = FsmState::FAULT;
-    setPrompt("FAULT: actuator error, pending preserved");
+    setPrompt((st == ActuatorStatus::ERR_MAGNET_TIMEOUT)
+                  ? "FAULT: magnet timeout, pending preserved"
+                  : "FAULT: actuator error, pending preserved");
     return;
   }
+
+  if (actuator_.isBusy()) {
+    return;
+  }
+
+  execute_started_ = false;
   state_ = FsmState::PARK;
   park_enter_ms_ = 0;
   park_timer_started_ = false;
@@ -422,9 +700,49 @@ void GameFsm::handlePark(uint32_t now_ms) {
     }
   }
   park_timer_started_ = false;
-  queueScan();
+  queueScan(now_ms, false);
   state_ = FsmState::VERIFY_REPLY;
   setPrompt("VERIFY_REPLY: confirming robot move");
+}
+
+void GameFsm::commitPendingMove(uint32_t now_ms) {
+  const thc::Move committed_move = pending_.move;
+  confirmed_board_ = pending_.expected_board;
+  pending_ = PendingTransaction{};
+  last_fault_ = FaultReason::NONE;
+
+  chess::formatMoveUci(committed_move, last_move_uci_);
+  if (committed_move.capture != ' ' || chess::isEnPassantMove(committed_move)) {
+    if (basket_count_ < 255) {
+      ++basket_count_;
+    }
+  }
+
+  checkGameOverAfterCommit();
+  if (state_ == FsmState::GAME_OVER) {
+    return;
+  }
+
+  const bool robot_promo = chess::isPromotionMove(committed_move);
+  if (robot_promo && cfg_.pause_on_robot_promotion) {
+    waiting_robot_promo_swap_ = true;
+    last_fault_ = FaultReason::AWAITING_ROBOT_PROMOTION_SWAP;
+    state_ = FsmState::MANUAL_ASSIST;
+    setPrompt("MANUAL_ASSIST: robot promoted to Q, swap token");
+    return;
+  }
+
+  state_ = FsmState::HUMAN_TURN;
+  resumeClock(now_ms);
+  if (state_ != FsmState::GAME_OVER) {
+    if (robot_promo) {
+      setPrompt("HUMAN_TURN: robot promoted to Q (swap token)");
+    } else if (isBasketNearFull()) {
+      setPrompt("HUMAN_TURN: basket nearly full, clear chute");
+    } else {
+      setPrompt("HUMAN_TURN: your move");
+    }
+  }
 }
 
 void GameFsm::handleVerifyReply(const protocol::Message& msg, uint32_t now_ms) {
@@ -447,16 +765,7 @@ void GameFsm::handleVerifyReply(const protocol::Message& msg, uint32_t now_ms) {
   }
 
   // Verified! Commit pending.expected_board to confirmedBoard and clear pending.
-  confirmed_board_ = pending_.expected_board;
-  pending_ = PendingTransaction{};
-  last_fault_ = FaultReason::NONE;
-
-  checkGameOverAfterCommit();
-  if (state_ != FsmState::GAME_OVER) {
-    state_ = FsmState::HUMAN_TURN;
-    resumeClock(now_ms);
-    setPrompt("HUMAN_TURN: your move");
-  }
+  commitPendingMove(now_ms);
 }
 
 void GameFsm::tick(uint32_t now_ms) {
@@ -477,16 +786,18 @@ void GameFsm::tick(uint32_t now_ms) {
       handlePlan();
       break;
     case FsmState::EXECUTE:
-      handleExecute();
+      handleExecute(now_ms);
       break;
     case FsmState::PARK:
       handlePark(now_ms);
       break;
-    case FsmState::NEED_REFERENCE:
     case FsmState::VERIFY_SETUP:
-    case FsmState::HUMAN_TURN:
     case FsmState::OBSERVE:
     case FsmState::VERIFY_REPLY:
+      handleScanTimeout(now_ms);
+      break;
+    case FsmState::HUMAN_TURN:
+    case FsmState::NEED_REFERENCE:
     case FsmState::CORRECT:
     case FsmState::MANUAL_ASSIST:
     case FsmState::FAULT:

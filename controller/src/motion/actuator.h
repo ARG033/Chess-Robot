@@ -12,7 +12,8 @@ enum class ActuatorStatus : uint8_t {
   OK = 0,
   ERR_LOCKED_OUT,     // calibration.isMotionPermitted() == false
   ERR_OUT_OF_BOUNDS,
-  ERR_LOG_FULL
+  ERR_LOG_FULL,
+  ERR_MAGNET_TIMEOUT
 };
 
 // Abstract actuator interface.
@@ -24,6 +25,12 @@ class IActuator {
 
   virtual ActuatorStatus executePlan(const CalibrationConfig& cal,
                                      const WaypointPlan& plan) = 0;
+  virtual ActuatorStatus startPlan(const CalibrationConfig& cal,
+                                   const WaypointPlan& plan,
+                                   uint32_t now_ms) = 0;
+  virtual ActuatorStatus update(const CalibrationConfig& cal,
+                                uint32_t now_ms) = 0;
+  virtual bool isBusy() const = 0;
   virtual ActuatorStatus moveXY(const CalibrationConfig& cal,
                                 double x_mm,
                                 double y_mm) = 0;

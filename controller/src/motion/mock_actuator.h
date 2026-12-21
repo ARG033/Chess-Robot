@@ -16,41 +16,95 @@ class MockActuator : public IActuator {
 
   ActuatorStatus executePlan(const CalibrationConfig& cal,
                              const WaypointPlan& plan) override {
-    if (!cal.isMotionPermitted()) {
-      ++blocked_count_;
-      magnet_on_ = false;
-      return ActuatorStatus::ERR_LOCKED_OUT;
+    const ActuatorStatus start_st = startPlan(cal, plan, 0);
+    if (start_st != ActuatorStatus::OK) {
+      return start_st;
     }
-
-    for (size_t i = 0; i < plan.count; ++i) {
-      const Waypoint& wp = plan.items[i];
-      ActuatorStatus st = ActuatorStatus::OK;
-      switch (wp.op) {
-        case WaypointOp::MOVE_XY:
-          st = moveXY(cal, wp.x_mm, wp.y_mm);
-          break;
-        case WaypointOp::SERVO_TRAVEL:
-        case WaypointOp::SERVO_PICKUP:
-        case WaypointOp::SERVO_BASKET_RELEASE:
-          st = setServo(cal, wp.op);
-          break;
-        case WaypointOp::MAGNET_ON:
-          st = setMagnet(cal, true);
-          break;
-        case WaypointOp::MAGNET_OFF:
-          st = setMagnet(cal, false);
-          break;
-        case WaypointOp::WAIT_SETTLE:
-          st = waitSettle(cal, wp.duration_ms);
-          break;
-      }
+    while (busy_) {
+      const ActuatorStatus st = update(cal, 0);
       if (st != ActuatorStatus::OK) {
-        magnet_on_ = false;
         return st;
       }
     }
     return ActuatorStatus::OK;
   }
+
+  ActuatorStatus startPlan(const CalibrationConfig& cal,
+                           const WaypointPlan& plan,
+                           uint32_t now_ms) override {
+    (void)now_ms;
+    if (!cal.isMotionPermitted()) {
+      ++blocked_count_;
+      magnet_on_ = false;
+      busy_ = false;
+      active_plan_.clear();
+      active_index_ = 0;
+      return ActuatorStatus::ERR_LOCKED_OUT;
+    }
+
+    active_plan_ = plan;
+    active_index_ = 0;
+    busy_ = (plan.count > 0);
+    return ActuatorStatus::OK;
+  }
+
+  ActuatorStatus update(const CalibrationConfig& cal,
+                        uint32_t now_ms) override {
+    if (!busy_) {
+      if (magnet_on_ && cal.max_magnet_on_ms > 0 &&
+          static_cast<uint32_t>(now_ms - magnet_on_ms_) >= cal.max_magnet_on_ms) {
+        magnet_on_ = false;
+        return ActuatorStatus::ERR_MAGNET_TIMEOUT;
+      }
+      return ActuatorStatus::OK;
+    }
+
+    if (!cal.isMotionPermitted()) {
+      ++blocked_count_;
+      magnet_on_ = false;
+      busy_ = false;
+      active_plan_.clear();
+      active_index_ = 0;
+      return ActuatorStatus::ERR_LOCKED_OUT;
+    }
+
+    if (magnet_on_ && cal.max_magnet_on_ms > 0 &&
+        static_cast<uint32_t>(now_ms - magnet_on_ms_) >= cal.max_magnet_on_ms) {
+      magnet_on_ = false;
+      busy_ = false;
+      active_plan_.clear();
+      active_index_ = 0;
+      return ActuatorStatus::ERR_MAGNET_TIMEOUT;
+    }
+
+    while (active_index_ < active_plan_.count) {
+      const ActuatorStatus st =
+          executeSingleWaypoint(cal, active_plan_.items[active_index_], now_ms);
+      if (st != ActuatorStatus::OK) {
+        magnet_on_ = false;
+        busy_ = false;
+        active_plan_.clear();
+        active_index_ = 0;
+        return st;
+      }
+      ++active_index_;
+      if (step_by_step_) {
+        break;
+      }
+    }
+
+    if (active_index_ >= active_plan_.count) {
+      busy_ = false;
+      active_plan_.clear();
+      active_index_ = 0;
+    }
+    return ActuatorStatus::OK;
+  }
+
+  bool isBusy() const override { return busy_; }
+
+  void setStepByStep(bool enabled) { step_by_step_ = enabled; }
+  bool stepByStep() const { return step_by_step_; }
 
   ActuatorStatus moveXY(const CalibrationConfig& cal,
                         double x_mm,
@@ -122,6 +176,9 @@ class MockActuator : public IActuator {
 
   void emergencyStop() override {
     magnet_on_ = false;
+    busy_ = false;
+    active_plan_.clear();
+    active_index_ = 0;
     ++estop_count_;
   }
 
@@ -139,9 +196,38 @@ class MockActuator : public IActuator {
     blocked_count_ = 0;
     estop_count_ = 0;
     magnet_on_ = false;
+    busy_ = false;
+    active_plan_.clear();
+    active_index_ = 0;
+    magnet_on_ms_ = 0;
   }
 
  private:
+  ActuatorStatus executeSingleWaypoint(const CalibrationConfig& cal,
+                                       const Waypoint& wp,
+                                       uint32_t now_ms) {
+    switch (wp.op) {
+      case WaypointOp::MOVE_XY:
+        return moveXY(cal, wp.x_mm, wp.y_mm);
+      case WaypointOp::SERVO_TRAVEL:
+      case WaypointOp::SERVO_PICKUP:
+      case WaypointOp::SERVO_BASKET_RELEASE:
+        return setServo(cal, wp.op);
+      case WaypointOp::MAGNET_ON: {
+        const ActuatorStatus st = setMagnet(cal, true);
+        if (st == ActuatorStatus::OK) {
+          magnet_on_ms_ = now_ms;
+        }
+        return st;
+      }
+      case WaypointOp::MAGNET_OFF:
+        return setMagnet(cal, false);
+      case WaypointOp::WAIT_SETTLE:
+        return waitSettle(cal, wp.duration_ms);
+    }
+    return ActuatorStatus::OK;
+  }
+
   bool record(const Waypoint& wp) {
     if (log_count_ >= kMaxLog) {
       return false;
@@ -157,7 +243,12 @@ class MockActuator : public IActuator {
   double current_x_mm_ = 0.0;
   double current_y_mm_ = 0.0;
   bool magnet_on_ = false;
+  uint32_t magnet_on_ms_ = 0;
   WaypointOp servo_pose_ = WaypointOp::SERVO_TRAVEL;
+  WaypointPlan active_plan_ = {};
+  size_t active_index_ = 0;
+  bool busy_ = false;
+  bool step_by_step_ = false;
 };
 
 }  // namespace chess_robot

@@ -1,5 +1,6 @@
 #include "chess_rules_wrapper.h"
 
+#include <stdio.h>
 #include <string.h>
 
 namespace chess_robot {
@@ -191,13 +192,98 @@ bool exportFen(const thc::ChessRules& board, char* dst, size_t cap) {
   if (dst == nullptr || cap == 0) {
     return false;
   }
-  thc::ChessRules copy = board;
-  const std::string fen = copy.ForsythPublish();
-  if (fen.size() >= cap) {
+  dst[0] = '\0';
+
+  size_t pos = 0;
+  auto appendChar = [&](char c) -> bool {
+    if (pos + 1 >= cap) {
+      dst[0] = '\0';
+      return false;
+    }
+    dst[pos++] = c;
+    return true;
+  };
+
+  // Piece placement (rank 8 down to rank 1, file a to file h)
+  for (int rank = 7; rank >= 0; --rank) {
+    int empty = 0;
+    for (int file = 0; file < 8; ++file) {
+      const int sq = (7 - rank) * 8 + file;
+      const char p = board.squares[sq];
+      if (p == ' ') {
+        ++empty;
+      } else {
+        if (empty > 0) {
+          if (!appendChar(static_cast<char>('0' + empty))) {
+            return false;
+          }
+          empty = 0;
+        }
+        if (!appendChar(p)) {
+          return false;
+        }
+      }
+    }
+    if (empty > 0) {
+      if (!appendChar(static_cast<char>('0' + empty))) {
+        return false;
+      }
+    }
+    if (rank > 0) {
+      if (!appendChar('/')) {
+        return false;
+      }
+    }
+  }
+
+  // Side to move
+  if (!appendChar(' ') || !appendChar(board.white ? 'w' : 'b')) {
+    return false;
+  }
+
+  // Castling availability
+  if (!appendChar(' ')) {
+    return false;
+  }
+  const bool wk = board.wking_allowed();
+  const bool wq = board.wqueen_allowed();
+  const bool bk = board.bking_allowed();
+  const bool bq = board.bqueen_allowed();
+  if (!wk && !wq && !bk && !bq) {
+    if (!appendChar('-')) {
+      return false;
+    }
+  } else {
+    if (wk && !appendChar('K')) return false;
+    if (wq && !appendChar('Q')) return false;
+    if (bk && !appendChar('k')) return false;
+    if (bq && !appendChar('q')) return false;
+  }
+
+  // En passant target square (matches thc::ChessPosition::ForsythPublish())
+  if (!appendChar(' ')) {
+    return false;
+  }
+  if (board.enpassant_target >= thc::a8 &&
+      board.enpassant_target <= thc::h1 &&
+      thc::get_rank(board.enpassant_target) != '1') {
+    if (!appendChar(thc::get_file(board.enpassant_target)) ||
+        !appendChar(thc::get_rank(board.enpassant_target))) {
+      return false;
+    }
+  } else {
+    if (!appendChar('-')) {
+      return false;
+    }
+  }
+
+  // Halfmove clock and fullmove number
+  const int n = snprintf(dst + pos, cap - pos, " %d %d",
+                         board.half_move_clock, board.full_move_count);
+  if (n <= 0 || static_cast<size_t>(n) >= cap - pos) {
     dst[0] = '\0';
     return false;
   }
-  memcpy(dst, fen.c_str(), fen.size() + 1);
   return true;
 }
 

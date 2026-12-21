@@ -1,6 +1,7 @@
 #ifndef CHESS_ROBOT_CALIBRATION_H
 #define CHESS_ROBOT_CALIBRATION_H
 
+#include <cmath>
 #include <stdint.h>
 
 namespace chess_robot {
@@ -14,6 +15,9 @@ struct Vec2Mm {
 // SAFETY: `valid` MUST default to false. Unmeasured fields stay zero/unset.
 // Never energize motors, servo, or electromagnet when !isMotionPermitted().
 struct CalibrationConfig {
+  static constexpr uint16_t kMinServoUs = 500;
+  static constexpr uint16_t kMaxServoUs = 2500;
+
   bool valid = false;
   bool has_pose_reference = false;
 
@@ -74,13 +78,19 @@ struct CalibrationConfig {
   bool isMotionPermitted() const {
     return valid &&
            has_pose_reference &&
-           steps_per_mm_x > 0.0 &&
-           steps_per_mm_y > 0.0 &&
-           max_x_mm > min_x_mm &&
-           max_y_mm > min_y_mm &&
-           servo_travel_us > 0 &&
-           servo_pickup_us > 0 &&
-           servo_basket_release_us > 0 &&
+           std::isfinite(steps_per_mm_x) && steps_per_mm_x > 0.0 &&
+           std::isfinite(steps_per_mm_y) && steps_per_mm_y > 0.0 &&
+           (dir_sign_x == 1 || dir_sign_x == -1) &&
+           (dir_sign_y == 1 || dir_sign_y == -1) &&
+           std::isfinite(max_speed_mm_s_x) && max_speed_mm_s_x > 0.0 &&
+           std::isfinite(max_speed_mm_s_y) && max_speed_mm_s_y > 0.0 &&
+           std::isfinite(accel_mm_s2_x) && accel_mm_s2_x > 0.0 &&
+           std::isfinite(accel_mm_s2_y) && accel_mm_s2_y > 0.0 &&
+           std::isfinite(min_x_mm) && std::isfinite(max_x_mm) && max_x_mm > min_x_mm &&
+           std::isfinite(min_y_mm) && std::isfinite(max_y_mm) && max_y_mm > min_y_mm &&
+           servo_travel_us >= kMinServoUs && servo_travel_us <= kMaxServoUs &&
+           servo_pickup_us >= kMinServoUs && servo_pickup_us <= kMaxServoUs &&
+           servo_basket_release_us >= kMinServoUs && servo_basket_release_us <= kMaxServoUs &&
            max_magnet_on_ms > 0;
   }
 };

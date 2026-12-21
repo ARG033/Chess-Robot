@@ -4,6 +4,12 @@ namespace chess_robot {
 namespace chess {
 namespace {
 
+#if defined(__GNUC__) || defined(__clang__)
+#define CHESS_ROBOT_NOINLINE __attribute__((noinline))
+#else
+#define CHESS_ROBOT_NOINLINE
+#endif
+
 struct SearchContext {
   const AiConfig* cfg = nullptr;
   uint32_t start_ms = 0;
@@ -40,24 +46,11 @@ void searchCallback(void* userdata) {
   }
 }
 
-bool pickFirstLegalFallback(const thc::ChessRules& position, thc::Move& out_move) {
-  thc::ChessRules copy = position;
-  thc::MOVELIST legal;
-  copy.GenLegalMoveList(&legal);
-  if (legal.count <= 0) {
-    return false;
-  }
-  out_move = legal.moves[0];
-  return true;
-}
-
 bool isValidMcumaxSquare(mcumax_square sq) {
   return (sq & 0x88U) == 0;
 }
 
-}  // namespace
-
-bool mapMcumaxMoveToThc(const thc::ChessRules& position,
+bool mapMcumaxMoveInList(const thc::MOVELIST& legal,
                         mcumax_move mv,
                         thc::Move& out_move) {
   if (!isValidMcumaxSquare(mv.from) || !isValidMcumaxSquare(mv.to)) {
@@ -71,10 +64,6 @@ bool mapMcumaxMoveToThc(const thc::ChessRules& position,
 
   const thc::Square src = thc::make_square(from_file, from_rank);
   const thc::Square dst = thc::make_square(to_file, to_rank);
-
-  thc::ChessRules copy = position;
-  thc::MOVELIST legal;
-  copy.GenLegalMoveList(&legal);
 
   for (int i = 0; i < legal.count; ++i) {
     const thc::Move m = legal.moves[i];
@@ -90,37 +79,99 @@ bool mapMcumaxMoveToThc(const thc::ChessRules& position,
   return false;
 }
 
-AiResult chooseBestMove(const thc::ChessRules& confirmed, const AiConfig& cfg) {
-  AiResult result;
-  result.difficulty = cfg.difficulty;
+// Isolated in its own stack frame so ~3 KB of thc::ChessRules + thc::MOVELIST
+// is released before mcumax_search_best_move() recurses.
+CHESS_ROBOT_NOINLINE bool preparePreSearch(const thc::ChessRules& confirmed,
+                                           bool deterministic,
+                                           bool& has_any_legal,
+                                           thc::Move& out_move,
+                                           bool& used_fallback) {
+  has_any_legal = false;
+  used_fallback = false;
 
-  // Check if any legal move exists first (game over / stalemate guard).
   thc::ChessRules copy = confirmed;
   thc::MOVELIST legal;
   copy.GenLegalMoveList(&legal);
   if (legal.count <= 0) {
+    return false;
+  }
+
+  has_any_legal = true;
+  if (deterministic) {
+    thc::Move det;
+    if (det.TerseIn(&copy, "e7e5")) {
+      out_move = det;
+      return true;
+    }
+    out_move = legal.moves[0];
+    used_fallback = true;
+    return true;
+  }
+  return true;
+}
+
+// Isolated post-search mapping + fallback in a single ~3 KB frame.
+CHESS_ROBOT_NOINLINE bool resolvePostSearch(const thc::ChessRules& confirmed,
+                                            bool timed_out,
+                                            mcumax_move mv,
+                                            thc::Move& out_move,
+                                            bool& used_fallback) {
+  thc::ChessRules copy = confirmed;
+  thc::MOVELIST legal;
+  copy.GenLegalMoveList(&legal);
+
+  if (!timed_out && mapMcumaxMoveInList(legal, mv, out_move)) {
+    used_fallback = false;
+    return true;
+  }
+
+  if (legal.count > 0) {
+    out_move = legal.moves[0];
+    used_fallback = true;
+    return true;
+  }
+
+  used_fallback = false;
+  return false;
+}
+
+}  // namespace
+
+bool mapMcumaxMoveToThc(const thc::ChessRules& position,
+                        mcumax_move mv,
+                        thc::Move& out_move) {
+  if (!isValidMcumaxSquare(mv.from) || !isValidMcumaxSquare(mv.to)) {
+    return false;
+  }
+  thc::ChessRules copy = position;
+  thc::MOVELIST legal;
+  copy.GenLegalMoveList(&legal);
+  return mapMcumaxMoveInList(legal, mv, out_move);
+}
+
+AiResult chooseBestMove(const thc::ChessRules& confirmed, const AiConfig& cfg) {
+  AiResult result;
+  result.difficulty = cfg.difficulty;
+
+  const bool is_det = (cfg.difficulty == AiDifficulty::DETERMINISTIC_TEST);
+  bool has_any_legal = false;
+  if (!preparePreSearch(confirmed, is_det, has_any_legal,
+                        result.move, result.used_fallback) ||
+      !has_any_legal) {
     return result;  // has_move = false
   }
 
-  // Deterministic mode for repeatable Milestone 1 vertical-slice tests.
-  if (cfg.difficulty == AiDifficulty::DETERMINISTIC_TEST) {
-    thc::Move det;
-    if (det.TerseIn(&copy, "e7e5")) {
-      result.has_move = true;
-      result.move = det;
-      return result;
-    }
-    result.has_move = pickFirstLegalFallback(confirmed, result.move);
-    result.used_fallback = result.has_move;
+  if (is_det) {
+    result.has_move = true;
     return result;
   }
 
-  // Export FEN from local copy into fixed buffer (keeps confirmed untouched).
+  // Export FEN into fixed buffer with zero heap allocation and zero ChessRules copy.
   char fen[128];
   if (!exportFen(confirmed, fen, sizeof(fen))) {
     result.fen_failed = true;
-    result.has_move = pickFirstLegalFallback(confirmed, result.move);
-    result.used_fallback = result.has_move;
+    result.has_move = resolvePostSearch(confirmed, true, MCUMAX_MOVE_INVALID,
+                                        result.move, result.used_fallback);
     return result;
   }
 
@@ -144,15 +195,8 @@ AiResult chooseBestMove(const thc::ChessRules& confirmed, const AiConfig& cfg) {
     result.elapsed_ms = cfg.now_ms() - ctx.start_ms;
   }
 
-  if (!ctx.timed_out && mapMcumaxMoveToThc(confirmed, mv, result.move)) {
-    result.has_move = true;
-    result.used_fallback = false;
-    return result;
-  }
-
-  // Timeout, abort, or invalid/null move: safe legal fallback from thc.
-  result.has_move = pickFirstLegalFallback(confirmed, result.move);
-  result.used_fallback = result.has_move;
+  result.has_move = resolvePostSearch(confirmed, ctx.timed_out, mv,
+                                      result.move, result.used_fallback);
   return result;
 }
 

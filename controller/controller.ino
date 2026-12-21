@@ -15,6 +15,7 @@
 
 #include <Arduino.h>
 
+#include "src/chess/chess_ai_wrapper.h"
 #include "src/motion/calibration.h"
 #include "src/motion/mock_actuator.h"
 #include "src/motion/waypoint_planner.h"
@@ -25,6 +26,26 @@ namespace {
 
 chess_robot::CalibrationConfig g_calibration;  // Defaults to valid = false
 chess_robot::MockActuator g_actuator;          // Phase 1: simulated only
+
+uint32_t esp32NowMs() {
+  return static_cast<uint32_t>(millis());
+}
+
+void esp32WatchdogFeed(void* /*userdata*/) {
+  yield();
+}
+
+// Phase 2+ ready AI configuration wired with millis() and watchdog yield().
+chess_robot::chess::AiConfig makeEsp32AiConfig(
+    chess_robot::chess::AiDifficulty difficulty =
+        chess_robot::chess::AiDifficulty::EASY) {
+  chess_robot::chess::AiConfig cfg;
+  cfg.difficulty = difficulty;
+  cfg.max_time_ms = 2000;
+  cfg.now_ms = &esp32NowMs;
+  cfg.watchdog_feed = &esp32WatchdogFeed;
+  return cfg;
+}
 
 void initPinsSafe() {
   using namespace chess_robot::pins;
@@ -73,6 +94,7 @@ void setup() {
   Serial.print("[BOOT_SAFE] calibration.valid=");
   Serial.println(g_calibration.valid ? "true" : "false (ACTUATION LOCKED OUT)");
   (void)g_actuator;
+  (void)makeEsp32AiConfig;
 }
 
 void loop() {
