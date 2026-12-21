@@ -35,27 +35,56 @@ Offline physical Cartesian chess opponent on two ESP32 boards using **Arduino ID
 All portable host-testable modules live under `controller/src/` and `camera/src/` with zero `<Arduino.h>`, `<Wire.h>`, or ESP32-only includes. `controller/src/shared/protocol.h` is mirrored byte-for-byte into `camera/src/shared/protocol.h`.
 
 ```text
-controller/
-├── controller.ino             # Safe boot, diagnostics, mock-game harness (Phase 2)
-├── hw_lcd.{h,cpp}             # I2C auto-detect (0x27/0x3F), Wire.setTimeOut(50), diff render
-├── hw_uart_cam.{h,cpp}        # Serial2 (RX2=16, TX2=17) fixed 128B parser + boot-chatter discard
-├── bench_cli.{h,cpp}          # Non-blocking USB Serial bench & mock-game CLI
-└── src/                       # 100% pure C++17 (host-testable)
-    ├── shared/                # pins_rev_d.h, protocol.h (canonical)
-    ├── motion/                # calibration.h, actuator.h, mock_actuator.h, waypoint_planner.{h,cpp}
-    ├── chess/                 # third_party/{thc,mcu-max}, chess_rules_wrapper.{h,cpp}, chess_ai_wrapper.{h,cpp}
-    ├── fsm/                   # game_fsm.{h,cpp} (non-blocking FSM + 3-slot model)
-    └── ui/                    # button_debouncer.h, lcd_formatter.{h,cpp} (16x2 & 20x4)
-camera/
-├── camera.ino                 # Quiet protocol v1 responder + opt-in CAL_* bench CLI
-├── cam_capture.{h,cpp}        # AI Thinker OV2640 QVGA RGB565, RAII FrameBufferGuard, DMA flush
-├── cam_config_store.{h,cpp}   # NVS (Preferences) load/save/reset with FNV-1a checksum
-└── src/                       # 100% pure C++17 (host-testable)
-    ├── shared/                # protocol.h (byte-for-byte mirror)
-    └── vision/                # vision_config.h, homography.{h,cpp}, color_classifier.{h,cpp}
-tests/
-├── test_milestone1.cpp        # Phase 1 regression suite (784 assertions)
-└── test_phase2.cpp            # Phase 2 UI, protocol mirror & warped vision suite (326 assertions)
+Chess-Robot/
+├── AGENTS.md                                  # Safety, scope, and coding rules
+├── README.md                                  # Build, CLI, calibration, and test guide
+├── controller/
+│   ├── controller.ino                         # Safe boot, diagnostics, live mocked-motion harness (Phase 2)
+│   ├── hw_lcd.{h,cpp}                         # I2C auto-detect (0x27/0x3F), Wire.setTimeOut(50), diff render
+│   ├── hw_uart_cam.{h,cpp}                    # Serial2 (RX2=16, TX2=17) fixed 128B parser + boot-chatter discard
+│   ├── bench_cli.{h,cpp}                      # Non-blocking USB Serial bench & mock-game CLI
+│   └── src/                                   # 100% pure C++17 (host-testable, zero <Arduino.h>)
+│       ├── shared/
+│       │   ├── pins_rev_d.h                   # Exact Rev D GPIO contract for U1
+│       │   └── protocol.h                     # Canonical UART2 ASCII protocol v1
+│       ├── motion/
+│       │   ├── calibration.h                  # CalibrationConfig (defaults to valid = false)
+│       │   ├── actuator.h                     # IActuator interface (lockout-gated)
+│       │   ├── mock_actuator.h                # Recording mock actuator (zero hardware output)
+│       │   └── waypoint_planner.{h,cpp}       # Normal, capture, castling, en passant planning
+│       ├── chess/
+│       │   ├── third_party/
+│       │   │   ├── thc/                       # Vendored thc-chess-library (thc.h, thc.cpp, LICENSE)
+│       │   │   └── mcu-max/                   # Vendored mcu-max 2.0.0 (mcu-max.h, mcu-max.c, LICENSE)
+│       │   ├── chess_rules_wrapper.{h,cpp}    # Color projection (./M/O) & legal-successor matcher
+│       │   └── chess_ai_wrapper.{h,cpp}       # Stateless FEN handoff, presets, watchdog/time cap
+│       ├── fsm/
+│       │   └── game_fsm.{h,cpp}               # Non-blocking 3-slot FSM
+│       └── ui/
+│           ├── button_debouncer.h             # Rollover-safe active-LOW debouncer (GPIO 34)
+│           └── lcd_formatter.{h,cpp}          # 16x2 & 20x4 formatter, UiStateTracker & line-diff tracking
+├── camera/
+│   ├── camera.ino                             # Quiet protocol v1 responder + opt-in CAL_* bench CLI
+│   ├── cam_capture.{h,cpp}                    # AI Thinker OV2640 QVGA RGB565, RAII FrameBufferGuard, DMA flush
+│   ├── cam_config_store.{h,cpp}               # NVS (Preferences) load/save/reset with FNV-1a checksum
+│   └── src/                                   # 100% pure C++17 (host-testable, zero <Arduino.h>)
+│       ├── shared/
+│       │   └── protocol.h                     # Byte-for-byte mirror of controller/src/shared/protocol.h
+│       └── vision/
+│           ├── vision_config.h                # 4 corners, rotation/mirror, HSV thresholds, consensus config
+│           ├── homography.{h,cpp}             # 3x3 2D projective homography (a1=0..h8=63)
+│           └── color_classifier.{h,cpp}       # Big-endian RGB565 sampler, ./M/O/?, consensus & grid overlay
+├── docs/
+│   ├── phase2_electronics_ui_vision.md        # Active Phase 2 specification & acceptance checkpoint
+│   ├── phase2_plan.md                         # Approved Phase 2 implementation plan & additions
+│   ├── hardware_breadboard_spec.md            # Active Rev D breadboard pinout & microstepping contract
+│   ├── START_HERE_Chess_Robot_Rev_D.md        # Full Rev D electrical, mechanical & protocol contract
+│   ├── Rev_D_Assembly.pdf                     # Rev D assembly & mechanical reference
+│   ├── phase1_offline_slice.md                # Completed Phase 1 specification
+│   └── phase1_plan.md                         # Completed Phase 1 implementation plan
+└── tests/
+    ├── test_milestone1.cpp                    # Phase 1 regression suite (784 assertions)
+    └── test_phase2.cpp                        # Phase 2 UI, protocol mirror & warped vision suite (326 assertions)
 ```
 
 ## Vendored MIT Libraries
@@ -163,9 +192,16 @@ Save the Serial Monitor output (containing `---BEGIN_JPG---` … `---END_JPG---`
 
 ## Active Documentation
 
-* `AGENTS.md` — Safety, scope, and coding rules
-* `docs/hardware_breadboard_spec.md` — Exact Rev D breadboard pinout & microstepping contract
-* `docs/phase2_electronics_ui_vision.md` — Phase 2 requirements & acceptance checkpoint
-* `docs/phase2_plan.md` — Approved Phase 2 plan & additions
-* `docs/phase1_offline_slice.md` / `docs/phase1_plan.md` — Phase 1 baseline
-* `docs/START_HERE_Chess_Robot_Rev_D.md` — Full Rev D electrical & mechanical contract
+### Rules & Active Phase (Phase 2)
+* [AGENTS.md](AGENTS.md) — Safety, scope, and embedded C++ coding rules
+* [docs/phase2_electronics_ui_vision.md](docs/phase2_electronics_ui_vision.md) — Phase 2 requirements & acceptance checkpoint
+* [docs/phase2_plan.md](docs/phase2_plan.md) — Approved Phase 2 file tree, dependencies & 4-step plan
+
+### Hardware Contract & Reference
+* [docs/hardware_breadboard_spec.md](docs/hardware_breadboard_spec.md) — Active Rev D breadboard GPIO pinout & software-controlled microstepping contract
+* [docs/START_HERE_Chess_Robot_Rev_D.md](docs/START_HERE_Chess_Robot_Rev_D.md) — Full Rev D electrical, mechanical & protocol contract
+* [docs/Rev_D_Assembly.pdf](docs/Rev_D_Assembly.pdf) — Rev D mechanical/assembly drawing
+
+### Completed Baseline (Phase 1)
+* [docs/phase1_offline_slice.md](docs/phase1_offline_slice.md) — Phase 1 acceptance criteria
+* [docs/phase1_plan.md](docs/phase1_plan.md) — Phase 1 implementation plan
