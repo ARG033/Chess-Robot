@@ -32,13 +32,15 @@ void BenchCli::begin(HwLcd* lcd,
                      HwUartCam* cam,
                      const ui::ButtonDebouncer* move_btn,
                      const uint32_t* btn_press_count,
-                     const CalibrationConfig* cal) {
+                     const CalibrationConfig* cal,
+                     const MockGameCallbacks* game_cb) {
   lcd_ = lcd;
   lcd_fmt_ = lcd_fmt;
   cam_ = cam;
   move_btn_ = move_btn;
   btn_press_count_ = btn_press_count;
   cal_ = cal;
+  game_cb_ = (game_cb != nullptr) ? *game_cb : MockGameCallbacks{};
 
   rx_buf_[0] = '\0';
   rx_len_ = 0;
@@ -49,6 +51,10 @@ void BenchCli::begin(HwLcd* lcd,
   bench_scan_pending_ = false;
   pending_bench_scan_id_ = 0;
   bench_scan_sent_ms_ = 0;
+}
+
+bool BenchCli::isMockActive() const {
+  return game_cb_.is_active != nullptr && game_cb_.is_active();
 }
 
 void BenchCli::update(uint32_t now_ms) {
@@ -151,28 +157,70 @@ void BenchCli::executeLine(char* raw_line, uint32_t now_ms) {
     cmdRelayTest(now_ms);
   } else if (strcmp(line, "stop") == 0) {
     cmdStop();
+  } else if (strcmp(line, "mock_start") == 0) {
+    if (game_cb_.start_mock != nullptr) {
+      game_cb_.start_mock(now_ms);
+    } else {
+      Serial.println("[CLI] mock_start unavailable.");
+    }
+  } else if (strcmp(line, "mock_done") == 0) {
+    if (game_cb_.confirm_hand_move != nullptr) {
+      game_cb_.confirm_hand_move(now_ms);
+    } else {
+      Serial.println("[CLI] mock_done unavailable.");
+    }
+  } else if (strcmp(line, "mock_stop") == 0) {
+    if (game_cb_.stop_mock != nullptr) {
+      game_cb_.stop_mock();
+    } else {
+      Serial.println("[CLI] mock_stop unavailable.");
+    }
+  } else if (strcmp(line, "confirm") == 0) {
+    if (game_cb_.confirm_setup != nullptr) {
+      game_cb_.confirm_setup(now_ms);
+    } else {
+      Serial.println("[CLI] confirm unavailable.");
+    }
+  } else if (strcmp(line, "promo") == 0) {
+    cmdPromo(arg, now_ms);
+  } else if (strcmp(line, "retry") == 0) {
+    if (game_cb_.retry_action != nullptr) {
+      game_cb_.retry_action(now_ms);
+    } else {
+      Serial.println("[CLI] retry unavailable.");
+    }
+  } else if (strcmp(line, "reconcile") == 0) {
+    cmdReconcile(arg, now_ms);
   } else {
     Serial.printf("[CLI] Unknown command '%s'. Type 'help'.\n", line);
   }
 }
 
 void BenchCli::printHelp() {
-  Serial.println("--- Phase 2 Step 2 Bench CLI (115200, Newline) ---");
-  Serial.println("  help           Show this command list");
-  Serial.println("  status         Show safety lockout, pin, LCD, button, UART2 & heap status");
-  Serial.println("  i2c_scan       Scan GPIO 21/22 I2C bus and re-probe LCD (0x27 / 0x3F)");
-  Serial.println("  btn_status     Read MOVE button (GPIO 34) raw/debounced state & press count");
-  Serial.println("  lcd_test       Show 4 s LCD self-test pattern");
-  Serial.println("  cam_ping       Send HELLO,1 over UART2 (TX2=17, RX2=16)");
-  Serial.println("  cam_scan [id]  Send SCAN,<id> over UART2 and wait up to 5 s for BOARD/ERR");
-  Serial.println("  relay_test     Opt-in 500 ms GPIO 18 HIGH pulse (UNPLUG MAGNET FIRST!)");
-  Serial.println("  stop           Force RELAY=LOW immediately & cancel active relay pulse");
+  Serial.println("--- Phase 2 Bench & Mock-Game CLI (115200, Newline) ---");
+  Serial.println("  help                    Show this command list");
+  Serial.println("  status                  Show safety lockout, pin, LCD, button, UART2, heap & FSM");
+  Serial.println("  i2c_scan                Scan GPIO 21/22 I2C bus and re-probe LCD (0x27 / 0x3F)");
+  Serial.println("  btn_status              Read MOVE button (GPIO 34) raw/debounced state & count");
+  Serial.println("  lcd_test                Show 4 s LCD self-test pattern");
+  Serial.println("  cam_ping                Send HELLO,1 over UART2 (TX2=17, RX2=16)");
+  Serial.println("  cam_scan [id]           Send SCAN,<id> (bench mode only, 5 s timeout)");
+  Serial.println("  relay_test              Opt-in 500 ms GPIO 18 HIGH pulse (UNPLUG MAGNET FIRST!)");
+  Serial.println("  stop                    Force RELAY=LOW, stop mock game & lock out calibration");
+  Serial.println("  mock_start              Start live mocked-motion game (MockActuator ONLY)");
+  Serial.println("  mock_done               Confirm robot piece moved by hand -> VERIFY_REPLY scan");
+  Serial.println("  mock_stop               Stop mock game & restore calibration.valid=false");
+  Serial.println("  confirm                 Confirm manual setup / retry VERIFY_SETUP scan");
+  Serial.println("  promo <q|r|b|n>         Resolve ambiguous human pawn promotion");
+  Serial.println("  retry                   Retry VERIFY_REPLY or confirm robot promotion swap");
+  Serial.println("  reconcile <commit|clear> Resolve pending move in MANUAL_ASSIST / FAULT");
 }
 
 void BenchCli::printStatus() {
   const bool cal_valid = (cal_ != nullptr) ? cal_->valid : false;
-  Serial.printf("[STATUS] calibration.valid=%s\n",
-                cal_valid ? "true" : "false (ACTUATION LOCKED OUT)");
+  Serial.printf("[STATUS] calibration.valid=%s (mock_game=%s)\n",
+                cal_valid ? "true (MOCK ONLY)" : "false (ACTUATION LOCKED OUT)",
+                isMockActive() ? "ACTIVE" : "OFF");
   Serial.printf("[STATUS] PINS: X_EN=%d Y_EN=%d MS=%d/%d/%d RELAY=%d SERVO(IO23)=UNATTACHED\n",
                 digitalRead(pins::X_EN),
                 digitalRead(pins::Y_EN),
@@ -196,6 +244,9 @@ void BenchCli::printStatus() {
                   static_cast<unsigned long>(cam_->rxLines()),
                   static_cast<unsigned long>(cam_->txLines()),
                   static_cast<unsigned long>(cam_->discardedBootLines()));
+  }
+  if (game_cb_.print_game_status != nullptr) {
+    game_cb_.print_game_status();
   }
   Serial.printf("[STATUS] HEAP: free=%lu B, max_alloc=%lu B\n",
                 static_cast<unsigned long>(ESP.getFreeHeap()),
@@ -270,6 +321,10 @@ void BenchCli::cmdCamPing() {
 }
 
 void BenchCli::cmdCamScan(const char* arg, uint32_t now_ms) {
+  if (isMockActive()) {
+    Serial.println("[CLI] Blocked while mock game is active (FSM owns SCAN IDs). Run 'mock_stop' first.");
+    return;
+  }
   if (cam_ == nullptr) {
     Serial.println("[CAM] UART2 adapter unavailable.");
     return;
@@ -295,6 +350,10 @@ void BenchCli::cmdCamScan(const char* arg, uint32_t now_ms) {
 }
 
 void BenchCli::cmdRelayTest(uint32_t now_ms) {
+  if (isMockActive()) {
+    Serial.println("[CLI] Blocked while mock game is active. Run 'mock_stop' first.");
+    return;
+  }
   Serial.printf("[RELAY_TEST] WARNING: Keep electromagnet physically UNPLUGGED! "
                 "Pulsing GPIO 18 HIGH for %lu ms...\n",
                 static_cast<unsigned long>(kRelayPulseMs));
@@ -306,7 +365,45 @@ void BenchCli::cmdRelayTest(uint32_t now_ms) {
 void BenchCli::cmdStop() {
   digitalWrite(pins::RELAY, pins::RELAY_IDLE);
   relay_pulse_active_ = false;
-  Serial.println("[SAFE] RELAY=LOW, steppers disabled.");
+  bench_scan_pending_ = false;
+  if (isMockActive() && game_cb_.stop_mock != nullptr) {
+    game_cb_.stop_mock();
+  }
+  Serial.println("[SAFE] RELAY=LOW, steppers disabled, actuation locked out.");
+}
+
+void BenchCli::cmdPromo(const char* arg, uint32_t now_ms) {
+  if (game_cb_.submit_promo == nullptr) {
+    Serial.println("[CLI] promo unavailable.");
+    return;
+  }
+  if (arg == nullptr || strlen(arg) != 1) {
+    Serial.println("[CLI] Usage: promo <q|r|b|n>");
+    return;
+  }
+  char p = arg[0];
+  if (p >= 'A' && p <= 'Z') {
+    p = static_cast<char>(p - 'A' + 'a');
+  }
+  if (p != 'q' && p != 'r' && p != 'b' && p != 'n') {
+    Serial.println("[CLI] Usage: promo <q|r|b|n>");
+    return;
+  }
+  game_cb_.submit_promo(p, now_ms);
+}
+
+void BenchCli::cmdReconcile(const char* arg, uint32_t now_ms) {
+  if (game_cb_.reconcile == nullptr) {
+    Serial.println("[CLI] reconcile unavailable.");
+    return;
+  }
+  if (arg != nullptr && strcmp(arg, "commit") == 0) {
+    game_cb_.reconcile(true, now_ms);
+  } else if (arg != nullptr && strcmp(arg, "clear") == 0) {
+    game_cb_.reconcile(false, now_ms);
+  } else {
+    Serial.println("[CLI] Usage: reconcile <commit|clear>");
+  }
 }
 
 }  // namespace hw
